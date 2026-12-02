@@ -7,7 +7,7 @@
     <string name="fw_redesign_tools">Tools</string>
     <string name="fw_redesign_nearby">Your devices</string>
     <string name="fw_redesign_mac">Mac connection</string>
-    <string name="fw_redesign_device_hint">Open FileWeave on your Mac and connect both devices to the same network.</string>
+    <string name="fw_redesign_device_hint">Open FileWeave on your Mac. Use the same Wi-Fi or Tailscale network on both devices.</string>
     <string name="fw_redesign_sharing">Share with devices</string>
     <string name="fw_redesign_transfer_empty">No transfers yet</string>
     <string name="fw_redesign_transfer_hint">Files and clipboard exchanges with your Mac appear here after they complete.</string>

@@ -2,7 +2,7 @@
 """FileWeave — 本地转录。
 
 用 sherpa-onnx 做三件事，全程离线：
-    1. Silero VAD      → 切出有人说话的片段
+    1. 能量分段         → 切出语音候选片段
     2. Paraformer-zh   → 每段的文字 + 句级时间戳
     3. Speaker Diarization → 谁在什么时候说话
 
@@ -15,7 +15,7 @@
 - 第 1 行 stdout 输出 `META <音频秒数>`，供上层估算耗时
 - 之后每段输出一行 `SEG <开始ms> <结束ms> <说话人> <文本>`
 - 最终 TXT 写到 <输出txt路径>，同时写一个 .json 侧车文件
-- 退出码 0 成功，非 0 失败（原因写 stderr）
+- 退出码 0 成功，7 表示未识别到语音，其他非 0 表示处理失败
 """
 
 import argparse
@@ -85,6 +85,10 @@ def main():
         return 2
     duration = len(samples) / float(rate)
     print(f"META {duration:.1f}", flush=True)
+    # The recognizer can invent words for digital silence or a constant DC offset.
+    if samples.size == 0 or samples.min() == samples.max():
+        log(tr("没有识别到任何语音内容", "No speech was recognized"))
+        return 7
 
     base = os.path.dirname(os.path.abspath(__file__))
     # 模型目录：优先用打包进 app 的，其次用 Application Support 下的
@@ -218,6 +222,13 @@ def main():
     log(f"ASR complete: {len(segments)} segments ({failed} failed), {asr_secs:.1f}s"
         f"（RTF {asr_secs / max(duration, .01):.3f}）")
 
+    if not any(texts):
+        if failed:
+            log(tr("语音解码失败，未获得可用文本", "Speech decoding failed without producing any text"))
+            return 5
+        log(tr("没有识别到任何语音内容", "No speech was recognized"))
+        return 7
+
     # ---------- 3. 说话人分离 ----------
     spk_turns = []
     t_spk = time.time()
@@ -278,10 +289,6 @@ def main():
             "spk": None if label == "-" else label,
             "text": text,
         })
-
-    if not sentences:
-        log(tr("没有识别到任何语音内容", "No speech was recognized"))
-        return 7
 
     for s in sentences:
         print(f"SEG {s['start']} {s['end']} {s['spk'] or '-'} {s['text']}", flush=True)

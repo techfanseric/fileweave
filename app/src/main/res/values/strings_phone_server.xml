@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="fw_connect_remote_storage">Connect remote storage…</string>
+    <string name="fw_share_this_phone_ftp">Share this phone via FTP</string>
+    <string name="fw_share_this_phone_webdav">Share this phone via WebDAV</string>
+    <string name="fw_phone_server_password_required">Set a password in the server settings before you start sharing.</string>
+    <string name="fw_phone_server_settings">Server settings</string>
+    <string name="fw_phone_server_anonymous">Anonymous access</string>
+    <string name="fw_phone_server_login">Sign in as %1$s</string>
+    <string name="fw_phone_server_read_write">Read and write</string>
+    <string name="fw_phone_server_read_only">Read only</string>
+    <string name="fw_phone_server_start_details">Shared folder\n%1$s\n\n%2$s · %3$s\n\nUse this server on a trusted local network. Traffic is unencrypted.</string>
+    <string name="fw_phone_server_start">Start sharing</string>
+</resources>

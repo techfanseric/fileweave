@@ -52,7 +52,9 @@ public struct Recording: Identifiable, Equatable, Hashable {
     /// 这里不再有「扫描根目录」这种硬编码，手机换目录结构也不用跟着改。
     public let remotePath: String
     public let size: Int64
+    public let durationMillis: Int64?
     public let modifiedAt: Date
+    var modifiedMillis: Int64 { Int64((modifiedAt.timeIntervalSince1970 * 1000).rounded()) }
 
     /// 文件夹共享服务用的 documentId。
     ///
@@ -101,10 +103,12 @@ public struct Recording: Identifiable, Equatable, Hashable {
                   modifiedAt: Date,
                   trashPath: String? = nil,
                   movedAt: Date? = nil,
-                  remoteId: String? = nil) {
+                  remoteId: String? = nil,
+                  durationMillis: Int64? = nil) {
         guard !rawPath.isEmpty else { return nil }
         self.remotePath = rawPath
         self.size = size
+        self.durationMillis = durationMillis.flatMap { $0 >= 0 ? $0 : nil }
         self.modifiedAt = modifiedAt
         self.remoteId = remoteId
         self.trashPath = trashPath
@@ -118,6 +122,14 @@ public struct Recording: Identifiable, Equatable, Hashable {
     }
 
     // MARK: - 文件名解析
+
+    var durationText: String? {
+        guard let milliseconds = durationMillis else { return nil }
+        let seconds = milliseconds / 1000
+        return seconds >= 3600
+            ? String(format: "%lld:%02lld:%02lld", seconds / 3600, seconds / 60 % 60, seconds % 60)
+            : String(format: "%lld:%02lld", seconds / 60, seconds % 60)
+    }
 
     /// 解析荣耀录音的命名规则：
     ///   录音机-20261009-1418          → 录音机应用

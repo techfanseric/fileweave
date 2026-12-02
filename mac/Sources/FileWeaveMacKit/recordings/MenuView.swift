@@ -69,7 +69,7 @@ public struct RecorderMenuView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .onChange(of: app.selection) { _, _ in disarm() }
-        .onDisappear { searchFocused = false }
+        .onDisappear { searchFocused = false; app.pendingCloudSummary = nil }
         .onChange(of: app.isPanelVisible) { _, visible in if visible { searchFocused = false } }
         .onExitCommand { searchFocused = false }
         .onReceive(NotificationCenter.default.publisher(for: .fileWeaveFind)) { _ in searchFocused = true }
@@ -89,19 +89,58 @@ public struct RecorderMenuView: View {
                 .frame(width: 1, height: 1)
                 .opacity(0)
                 .focusable()
+                .focusEffectDisabled()
                 .accessibilityHidden(true)
 
             if !overviewVisible { header; Divider() }
-            if app.hasRecordsToShow {
+            if app.hasRecordsToShow && !overviewVisible {
                 filterBar
                 Divider()
             }
             list
+                .overlay(alignment: .bottom) {
+                    if !app.pendingTrashConfirmation.isEmpty { inlineTrashConfirmation }
+                    else if let request = app.pendingCloudSummary { cloudSummaryConfirmation(for: request) }
+                }
             if app.hasRecordsToShow {
                 Divider()
                 footer
             }
         }
+    }
+
+    private func cloudSummaryConfirmation(for request: AppState.CloudSummaryRequest) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(L("为「{0}」生成云端摘要？", request.recording.subject)).font(.headline)
+            Text(L("会把这条录音的部分转录文本发送至 {0}。音频保留在设备上。", request.destination))
+                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            HStack {
+                Spacer()
+                Button(L("取消")) { app.pendingCloudSummary = nil }
+                Button(L("生成云端摘要")) { app.confirmCloudSummary() }.buttonStyle(.borderedProminent)
+            }
+        }
+        .padding(12)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 9))
+        .padding(8)
+    }
+
+    private var inlineTrashConfirmation: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "trash").foregroundStyle(.secondary)
+            Text(app.pendingTrashConfirmation.count == 1
+                 ? L("把「{0}」移到手机回收站？", app.pendingTrashConfirmation[0].subject)
+                 : L("把 {0} 条录音移到手机回收站？", app.pendingTrashConfirmation.count))
+                .lineLimit(1)
+            Spacer(minLength: 8)
+            Button(L("取消")) { app.pendingTrashConfirmation = [] }
+            Button(L("移到回收站"), role: .destructive) { app.confirmPendingTrash() }
+        }
+        .controlSize(.small)
+        .padding(.horizontal, 12).frame(height: 42)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+        .shadow(color: .black.opacity(0.12), radius: 8, y: 3)
+        .padding(12)
     }
 
     // MARK: 顶栏
@@ -206,16 +245,13 @@ public struct RecorderMenuView: View {
                 }
                 .pickerStyle(.inline)
             } label: {
-                HStack(spacing: 2) {
-                    Text(app.groupMode.label)
-                        .font(.system(size: 12))
-                    Image(systemName: "chevron.down")
-                        .font(.system(size: 8, weight: .semibold))
-                }
+                Text(app.groupMode.label)
+                    .font(.system(size: 12))
                 .foregroundStyle(.secondary)
             }
             .menuStyle(.borderlessButton)
-            .menuIndicator(.hidden)
+            .menuIndicator(.visible)
+            .controlSize(.small)
             .fixedSize()
         }
         .padding(.horizontal, Metrics.rowPaddingH)
@@ -330,10 +366,13 @@ public struct RecorderMenuView: View {
     @ViewBuilder
     private var recordingList: some View {
         let secs = app.sections
+        let columns = RecordingColumnWidths(recordings: secs.flatMap(\.rows))
 
         if secs.isEmpty {
             if app.link.isReady {
                 emptyFilterState
+            } else if !app.localTranscripts.isEmpty {
+                offlineTranscriptList
             } else {
                 disconnectedState
             }
@@ -344,6 +383,7 @@ public struct RecorderMenuView: View {
                         ForEach(sec.rows) { rec in
                             RecordingRow(
                                 rec: rec,
+                                columns: columns,
                                 armedTrash: armedTrash == rec.id,
                                 onTrashTap: { handleTrashTap(rec) }
                             )
@@ -352,7 +392,7 @@ public struct RecorderMenuView: View {
                             .listRowInsets(EdgeInsets(top: 2, leading: 0, bottom: 2, trailing: 0))
                         }
                     } header: {
-                        sectionHeader(sec.title, count: sec.rows.count)
+                        sectionHeader(sec.title, rows: sec.rows)
                     }
                 }
             }
@@ -370,6 +410,28 @@ public struct RecorderMenuView: View {
             .environment(\.defaultMinListRowHeight, Metrics.rowOneLine)
             .frame(maxHeight: .infinity)
         }
+    }
+
+    private var offlineTranscriptList: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                Label(L("可离线阅读的本地转录"), systemImage: "text.alignleft").font(.headline)
+                Spacer()
+                Button(L("查看转录文件夹")) { app.revealTranscriptFolder() }
+            }
+            .padding(12)
+            Divider()
+            List(app.localTranscripts) { transcript in
+                Button { app.openTranscript(id: transcript.id, title: transcript.title) } label: {
+                    HStack {
+                        Text(transcript.title).lineLimit(1).truncationMode(.middle)
+                        Spacer()
+                        Text(transcript.date, style: .date).foregroundStyle(.secondary)
+                    }
+                    .contentShape(Rectangle())
+                }.buttonStyle(.plain)
+            }.listStyle(.plain)
+        }.frame(maxHeight: .infinity)
     }
 
     /// 连上了、但当前条件下没有录音。
@@ -435,15 +497,38 @@ public struct RecorderMenuView: View {
         .padding(.vertical, 28)
     }
 
-    private func sectionHeader(_ title: String, count: Int) -> some View {
+    private func sectionHeader(_ title: String, rows: [Recording]) -> some View {
         HStack(spacing: 6) {
             Text(title)
                 .font(.system(size: 12, weight: .semibold))
                 .foregroundStyle(.secondary)
-            Text("\(count)")
+            Text("\(rows.count)")
                 .font(.system(size: 12).monospacedDigit())
                 .foregroundStyle(.quaternary)
             Spacer()
+            if !app.showTrashOnly {
+                Button { Task { await app.transcribeRecordings(rows) } } label: {
+                    Image(systemName: "text.bubble")
+                        .font(.system(size: 12))
+                        .frame(width: 20, height: 20)
+                }
+                .buttonStyle(.plain)
+                .disabled(!app.asrAvailable || !rows.contains { app.transcript(for: $0) == nil && !app.isTranscribing($0) })
+                .help(L("转录此组未转录的录音"))
+                .accessibilityLabel(L("转录此组未转录的录音") + ": " + title)
+            }
+            Menu {
+                RecordingGroupMenu(rows: rows)
+            } label: {
+                Image(systemName: "ellipsis")
+                    .font(.system(size: 12))
+                    .frame(width: 20, height: 20)
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .help(L("更多"))
+            .accessibilityLabel(L("更多操作：{0}", title))
         }
         .padding(.horizontal, Metrics.rowPaddingH)
         .padding(.top, 8)
@@ -453,85 +538,92 @@ public struct RecorderMenuView: View {
     // MARK: 底栏
 
     private var footer: some View {
-        VStack(spacing: 6) {
-
-            if !overviewVisible, let err = app.errorText {
-                Text(err)
-                    .font(.system(size: 12))
-                    .foregroundStyle(.red)
-                    .lineLimit(2)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            } else if !overviewVisible && app.selection.isEmpty, let info = app.infoText {
-                Text(info)
-                    .font(.system(size: 12))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
-
-            // 本地转录入口、扫描状态与当前选择操作。
-            HStack(spacing: 8) {
-                Group {
-                    if app.transcriptFolderExists {
-                        Button {
-                            app.revealTranscriptFolder()
-                        } label: {
-                            Label(L("转录文件夹"), systemImage: "folder")
-                                .labelStyle(.titleAndIcon)
-                                .font(.system(size: 12))
-                        }
-                        .buttonStyle(.plain)
-                        .foregroundStyle(Color.accentColor)
-                        .help(app.transcriptFolderDisplay)
-                    }
-                }
-                .frame(minWidth: 78, alignment: .leading)
-
-                Spacer(minLength: 4)
-
-                // 新增计数挪到刷新旁边：它是「这一轮扫到了什么」的一部分，
-                // 和刷新时刻天然成对。放顶栏时它夹在机型和搜索框中间，
-                // 扫一次跳一下，位置也不固定。
-                if app.newCount > 0 {
+        // 短暂状态与底栏操作共享一行，不因一句提示压缩列表高度。
+        HStack(spacing: 8) {
+            Group {
+                if app.activeTaskTitle != nil || app.errorText != nil || app.recordingConnectionError != nil || (app.selection.isEmpty && app.infoText != nil) {
+                    footerStatus
+                } else if app.transcriptFolderExists {
                     Button {
-                        app.clearNewFlags()
+                        app.revealTranscriptFolder()
                     } label: {
-                        HStack(spacing: 3) {
-                            Image(systemName: "sparkles")
-                                .font(.system(size: 12))
-                            Text(L("{0} 条新增", app.newCount))
-                                .font(.system(size: 12, weight: .medium))
-                        }
-                        .foregroundStyle(Color.accentColor)
+                        Label(L("转录文件夹"), systemImage: "folder")
+                            .labelStyle(.titleAndIcon)
+                            .font(.system(size: 12))
                     }
                     .buttonStyle(.plain)
-                    .help(L("点击标记为已读"))
+                    .foregroundStyle(Color.accentColor)
+                    .help(app.transcriptFolderDisplay)
                 }
-
-                if let at = app.lastScanAt {
-                    Text(Fmt.clock.string(from: at))
-                        .font(.system(size: 12).monospacedDigit())
-                        .foregroundStyle(.tertiary)
-                        .help(L("上次扫描时间"))
-                }
-
-                Spacer(minLength: 4)
-
-                Group {
-                    HStack(spacing: 8) {
-                        if !app.selection.isEmpty {
-                            Text(L("已选 {0}", app.selection.count))
-                                .font(.system(size: 12))
-                                .foregroundStyle(.secondary)
-                        }
-                        batchMenu
-                    }
-                }
-                .frame(minWidth: 78, alignment: .trailing)
             }
+            .frame(minWidth: 78, maxWidth: 230, alignment: .leading)
+
+            Spacer(minLength: 4)
+
+            // 新增计数挪到刷新旁边：它是「这一轮扫到了什么」的一部分，
+            // 和刷新时刻天然成对。放顶栏时它夹在机型和搜索框中间，
+            // 扫一次跳一下，位置也不固定。
+            if app.newCount > 0 {
+                Button {
+                    app.clearNewFlags()
+                } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: "sparkles")
+                            .font(.system(size: 12))
+                        Text(L("{0} 条新增", app.newCount))
+                            .font(.system(size: 12, weight: .medium))
+                    }
+                    .foregroundStyle(Color.accentColor)
+                }
+                .buttonStyle(.plain)
+                .help(L("点击标记为已读"))
+            }
+
+            if let at = app.lastScanAt {
+                Text(Fmt.clock.string(from: at))
+                    .font(.system(size: 12).monospacedDigit())
+                    .foregroundStyle(.tertiary)
+                    .help(L("上次扫描时间"))
+            }
+
+            Spacer(minLength: 4)
+
+            Group {
+                HStack(spacing: 8) {
+                    if !app.selection.isEmpty {
+                        Text(L("已选 {0}", app.selection.count))
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                    }
+                    batchMenu
+                }
+            }
+            .frame(minWidth: 78, alignment: .trailing)
         }
         .padding(.horizontal, Metrics.rowPaddingH)
         .padding(.vertical, 8)
+    }
+
+    @ViewBuilder private var footerStatus: some View {
+        if let title = app.activeTaskTitle {
+            HStack(spacing: 5) {
+                ProgressView().controlSize(.small)
+                Text(title).lineLimit(1)
+                if app.fileTransferTitle != nil {
+                    Button { app.cancelFileTransfer() } label: { Image(systemName: "xmark.circle") }
+                        .buttonStyle(.borderless).help(L("取消")).accessibilityLabel(L("取消"))
+                }
+            }.font(.system(size: 12)).foregroundStyle(.secondary).help(title)
+        } else if let error = app.errorText {
+            Label(LocalizedText.refresh(error), systemImage: "exclamationmark.triangle")
+                .font(.system(size: 12)).foregroundStyle(.red).lineLimit(1).help(error)
+        } else if let detail = app.recordingConnectionError {
+            Label(L("手机未连接"), systemImage: "iphone.slash")
+                .font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(1)
+                .help(LocalizedText.refresh(detail))
+        } else if app.selection.isEmpty, let info = app.infoText {
+            Text(info).font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(1).help(info)
+        }
     }
 
     /// 右上角「更多」：全库级别的批量动作，和底部的「批量操作」区分开
@@ -568,11 +660,6 @@ public struct RecorderMenuView: View {
             Button(L("下载全部筛选结果…")) {
                 Task { await app.downloadAllVisible() }
             }
-
-            Button(L("补齐缺失的摘要")) {
-                app.summarizeAllMissing()
-            }
-            .disabled(!app.aiSummaryEnabled || !app.aiSummaryAvailable)
 
             Divider()
 
@@ -636,7 +723,7 @@ public struct RecorderMenuView: View {
                 .disabled(!app.asrAvailable)
                 Divider()
                 Button(L("移到回收站…"), role: .destructive) {
-                    TrashConfirm.present(for: app.selectedRecordings, app: app)
+                    app.requestTrashConfirmation(app.selectedRecordings)
                 }
             }
             Divider()
@@ -658,11 +745,78 @@ public struct RecorderMenuView: View {
     }
 }
 
+/// Popover recordings reuse the navigation/title row for filtering instead of
+/// spending a second full-width row on controls.
+struct RecorderCompactControls: View {
+    @EnvironmentObject private var app: AppState
+
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            expandedControls
+            HStack(spacing: 10) {
+                Menu {
+                    ForEach(app.kindCounts, id: \.label) { item in
+                        Toggle("\(item.label) \(item.count)", isOn: Binding(
+                            get: { app.kindFilter == item.kind },
+                            set: { app.kindFilter = $0 ? item.kind : nil }
+                        ))
+                    }
+                    Divider()
+                    Toggle(L("回收站"), isOn: Binding(get: { app.showTrashOnly }, set: { app.setTrashView($0) }))
+                } label: {
+                    Text(app.showTrashOnly ? L("回收站") : app.kindFilter?.label ?? L("录音筛选"))
+                }
+                .menuStyle(.borderlessButton).controlSize(.small).fixedSize()
+                groupingMenu
+            }
+        }
+        .font(.system(size: 12))
+    }
+
+    private var expandedControls: some View {
+        HStack(spacing: 10) {
+            ForEach(app.kindCounts, id: \.label) { item in
+                compactTab(item.label, count: item.count, active: app.kindFilter == item.kind) {
+                    app.kindFilter = app.kindFilter == item.kind ? nil : item.kind
+                }
+            }
+            if app.trashableCount > 0 || app.showTrashOnly {
+                compactTab(L("回收站"), count: app.trashableCount, active: app.showTrashOnly) {
+                    app.setTrashView(!app.showTrashOnly)
+                }
+            }
+            groupingMenu
+        }.fixedSize()
+    }
+
+    private var groupingMenu: some View {
+        Menu {
+            Picker(L("分组"), selection: $app.groupMode) {
+                ForEach(GroupMode.allCases) { mode in Text(mode.label).tag(mode) }
+            }
+        } label: {
+            Text(app.groupMode.label).foregroundStyle(.secondary)
+        }
+        .menuStyle(.borderlessButton).menuIndicator(.visible).controlSize(.small).fixedSize()
+    }
+
+    private func compactTab(_ title: String, count: Int, active: Bool,
+                            action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 3) {
+                Text(title).fontWeight(active ? .semibold : .regular)
+                Text("\(count)").monospacedDigit().foregroundStyle(active ? Color.accentColor : .secondary)
+            }.foregroundStyle(active ? Color.accentColor : .secondary).lineLimit(1).fixedSize()
+        }.buttonStyle(.plain)
+    }
+}
+
 // MARK: - 单行
 
 struct RecordingRow: View {
     @EnvironmentObject private var app: AppState
     let rec: Recording
+    let columns: RecordingColumnWidths
     /// 是否处于「再点一次就删」的待确认状态
     var armedTrash: Bool = false
     var onTrashTap: () -> Void = {}
@@ -679,6 +833,10 @@ struct RecordingRow: View {
     /// 回收站条目固定显示删除时间；否则搜索命中正文时给上下文，否则给摘要/预览
     private var secondLine: String? {
         if let t = trashLine { return t }
+        if app.isQueuedForTranscription(rec) { return L("本地转录排队中") }
+        if isTranscribing { return L("正在本地转录 · {0}%", Int(app.progress(for: rec) * 100)) }
+        if app.transcriptionFailures.contains(rec.id) { return L("本地转录失败，可重试") }
+        if app.cloudSummariesInProgress.contains(rec.id) { return L("正在生成云端摘要…") }
         return app.secondLine(for: rec)
     }
     private var isPicked: Bool { app.isSelected(rec) }
@@ -702,28 +860,39 @@ struct RecordingRow: View {
                 // 第一行：对象名 + 右侧元信息（时间、大小），让第二行独占整宽。
                 // 不要用 alignmentGuide(.firstTextBaseline) —— 与固定高度元素组合会
                 // 形成布局反馈环，SwiftUI 反复重算把 CPU 打满。
-                HStack(spacing: 6) {
-                    Text(rec.subject)
-                        .font(.system(size: 13, weight: isNew ? .semibold : .regular))
-                        .lineLimit(1)
-
-                    if isNew {
-                        Circle()
-                            .fill(Color.red)
-                            .frame(width: 5, height: 5)
+                HStack(spacing: RecordingColumnWidths.spacing) {
+                    HStack(spacing: 6) {
+                        Text(rec.subject)
+                            .font(.system(size: 13, weight: isNew ? .semibold : .regular))
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                        if isNew {
+                            Circle().fill(Color.red).frame(width: 5, height: 5)
+                        }
                     }
+                    .frame(maxWidth: .infinity, alignment: .leading)
 
-                    Spacer(minLength: 10)
-
-                    Text(Fmt.dayTime.string(from: rec.displayTime))
-                        .font(.system(size: 12).monospacedDigit())
+                    Text(rec.durationText ?? "—")
+                        .font(Font(RecordingColumnWidths.metadataFont))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
+                        .frame(width: columns.duration, alignment: .trailing)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .help(rec.durationText.map { L("时长：{0}", $0) } ?? L("无法读取录音时长"))
+
+                    Text(Fmt.dayTime.string(from: rec.displayTime))
+                        .font(Font(RecordingColumnWidths.metadataFont))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .frame(width: columns.date, alignment: .trailing)
+                        .fixedSize(horizontal: true, vertical: false)
 
                     Text(rec.sizeText)
-                        .font(.system(size: 12).monospacedDigit())
+                        .font(Font(RecordingColumnWidths.metadataFont))
                         .foregroundStyle(.tertiary)
                         .lineLimit(1)
+                        .frame(width: columns.size, alignment: .trailing)
+                        .fixedSize(horizontal: true, vertical: false)
                 }
 
                 // 第二行：预览/摘要，整行宽度都是它的
@@ -740,18 +909,23 @@ struct RecordingRow: View {
             // 回收站里的整块压暗，一眼能和还能用的分开
             .opacity(isTrashed ? 0.75 : 1)
 
-            // 主槽：回收站里是「还原」，否则是「转录」
-            if isTrashed {
-                restoreButton
-            } else {
-                transcribeButton
-            }
-
-            // 删除槽：只在还在库里时出现，已删的交给上面的还原按钮，
-            // 免得一行上出现两个一模一样的还原图标。
             if !isTrashed {
-                trashSlot
+                transcribeButton
+                    .frame(width: RecordingColumnWidths.action, height: 20)
             }
+            Menu {
+                RecordingContextMenu(rec: rec, onTrashTap: onTrashTap)
+            } label: {
+                Image(systemName: "ellipsis")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .frame(width: RecordingColumnWidths.action)
+            .fixedSize(horizontal: true, vertical: false)
+            .help(L("更多"))
+            .accessibilityLabel(L("更多操作：{0}", rec.subject))
         }
         .padding(.horizontal, Metrics.rowPaddingH)
         .padding(.vertical, Metrics.rowPaddingV)
@@ -819,15 +993,7 @@ struct RecordingRow: View {
 
     @ViewBuilder
     private var transcribeButton: some View {
-        if !app.asrAvailable {
-            Image(systemName: "text.bubble")
-                .font(.system(size: 12))
-                .foregroundStyle(.quaternary)
-                .help(app.asrUnavailableReason ?? L("转录环境未就绪"))
-        } else if isTranscribing {
-            ProgressRing(progress: app.progress(for: rec))
-                .help(L("转录中…"))
-        } else if let t = transcript {
+        if let t = transcript {
             Button { app.openTranscript(rec) } label: {
                 Image(systemName: "text.bubble.fill")
                     .font(.system(size: 12))
@@ -835,17 +1001,75 @@ struct RecordingRow: View {
             }
             .buttonStyle(.plain)
             .help(L("已转录 {0} 句，点击查看", t.sentenceCount))
+        } else if !app.asrAvailable {
+            Image(systemName: "text.bubble")
+                .font(.system(size: 12))
+                .foregroundStyle(.quaternary)
+                .help(app.asrUnavailableReason ?? L("转录环境未就绪"))
+        } else if isTranscribing {
+            ProgressRing(progress: app.progress(for: rec))
+                .help(L("转录中…"))
+        } else if app.isQueuedForTranscription(rec) {
+            Image(systemName: "clock").font(.system(size: 12)).foregroundStyle(.secondary)
+                .help(L("本地转录排队中"))
         } else {
+            let failed = app.transcriptionFailures.contains(rec.id)
             Button { Task { await app.transcribe(rec) } } label: {
-                Image(systemName: "text.bubble")
+                Image(systemName: failed ? "arrow.clockwise" : "text.bubble")
                     .font(.system(size: 12))
                     .foregroundStyle(.secondary)
             }
             .buttonStyle(.plain)
-            .help(L("转录为文字 · 按 {0}识别说话人", app.speakerHintText(for: rec)))
+            .help(failed ? L("重试本地转录") : L("转录为文字 · 按 {0}识别说话人", app.speakerHintText(for: rec)))
         }
     }
 
+}
+
+private struct RecordingGroupMenu: View {
+    @EnvironmentObject private var app: AppState
+    let rows: [Recording]
+
+    var body: some View {
+        Button(L("转录此组未转录的录音")) {
+            Task { await app.transcribeRecordings(rows) }
+        }
+        .disabled(!app.asrAvailable || !rows.contains { !app.isTrashed($0) && app.transcript(for: $0) == nil && !app.isTranscribing($0) })
+
+        Button(L("下载此组录音…")) {
+            guard let directory = app.pickDownloadDirectory(count: rows.count) else { return }
+            Task { await app.download(recs: rows, into: directory) }
+        }
+        Button(L("复制此组 CLI 命令")) {
+            let prefix = app.fileOperationsSource?.cliPrefix ?? "fileweave"
+            func quoted(_ value: String) -> String {
+                "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
+            }
+            let commands = rows.map {
+                "\(prefix) recordings get --id \(quoted($0.remoteId ?? "")) --output \"$HOME/Downloads/\"\(quoted($0.fileName))"
+            }.joined(separator: "\n")
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(commands, forType: .string)
+        }
+        .disabled(rows.contains { $0.remoteId == nil })
+        Divider()
+        Button(L("选中此组录音")) { app.selection.formUnion(rows.map(\.id)) }
+            .disabled(rows.allSatisfy { app.isSelected($0) })
+        Button(L("取消选中此组录音")) { app.selection.subtract(rows.map(\.id)) }
+            .disabled(!rows.contains { app.isSelected($0) })
+        Divider()
+        if rows.allSatisfy({ app.isTrashed($0) }) {
+            Button(L("还原此组录音")) {
+                Task {
+                    for rec in rows { await app.restoreFromTrash(rec) }
+                }
+            }
+        } else {
+            Button(L("将此组移到手机回收站…"), role: .destructive) {
+                app.requestTrashConfirmation(rows.filter { !app.isTrashed($0) })
+            }
+        }
+    }
 }
 
 private struct RecordingContextMenu: View {
@@ -857,6 +1081,10 @@ private struct RecordingContextMenu: View {
     private var isPicked: Bool { app.isSelected(rec) }
 
     var body: some View {
+        Button(L("复制 CLI 命令")) { copyCLI() }
+            .disabled(rec.remoteId == nil)
+        PhoneFileOperationMenu(item: PhoneActionItem(scope: "recordings", path: rec.filePath), source: app.fileOperationsSource)
+        Divider()
         // 在回收站里的条目文件还在（只是换了一个位置），
         // 所以转录、下载一样能用，菜单不要把它们藏掉。
         if isTrashed {
@@ -868,11 +1096,9 @@ private struct RecordingContextMenu: View {
         Button(L("转录为文字…")) { Task { await app.transcribe(rec) } }
             .disabled(!app.asrAvailable)
 
-        if let t = transcript {
-            Button(L("重新生成摘要")) {
-                app.generateSummary(for: rec,
-                                    txtURL: URL(fileURLWithPath: t.txtPath))
-            }
+        if transcript != nil {
+            Button(L("生成云端摘要…")) { app.requestCloudSummary(for: rec) }
+                .disabled(app.cloudSummariesInProgress.contains(rec.id))
         }
 
         Menu(L("转录时假定人数")) {
@@ -889,11 +1115,12 @@ private struct RecordingContextMenu: View {
 
         Divider()
 
-        if app.isTrashed(rec) {
-            Button(L("从手机回收站还原")) { Task { await app.restoreFromTrash(rec) } }
-        } else {
+        if !app.isTrashed(rec) {
             Button(L("移到手机回收站…"), role: .destructive) {
-                onTrashTap()
+                // A menu disappears after its first click, so it must never
+                // reuse the row's two-click trash affordance.  Confirm the
+                // actual target set once, and honour an existing multi-select.
+                app.requestTrashConfirmation(isPicked ? app.selectedRecordings : [rec])
             }
         }
 
@@ -908,6 +1135,14 @@ private struct RecordingContextMenu: View {
         if let p = app.libraryPath(for: rec) {
             Button(L("在访达中显示音频")) { NSWorkspace.shared.activateFileViewerSelecting([p]) }
         }
+    }
+
+    private func copyCLI() {
+        guard let remoteId = rec.remoteId else { return }
+        let id = "'" + remoteId.replacingOccurrences(of: "'", with: "'\\''") + "'"
+        let name = "'" + rec.fileName.replacingOccurrences(of: "'", with: "'\\''") + "'"
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString("\(app.fileOperationsSource?.cliPrefix ?? "fileweave") recordings get --id \(id) --output \"$HOME/Downloads/\"\(name)", forType: .string)
     }
 }
 

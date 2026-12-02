@@ -7,6 +7,7 @@ import androidx.annotation.StyleRes
 import androidx.lifecycle.Observer
 import androidx.preference.SwitchPreferenceCompat
 import me.zhanghai.android.files.R
+import me.zhanghai.android.files.settings.confirmPhoneServerStart
 
 /** 服务器总开关，显示启动/运行/停止状态，点击切换，与 FtpServerStatePreference 同款。 */
 class WebDavServerStatePreference : SwitchPreferenceCompat {
@@ -58,6 +59,8 @@ class WebDavServerStatePreference : SwitchPreferenceCompat {
     }
 
     override fun onClick() {
-        WebDavServerService.toggle(context)
+        if (WebDavServerService.stateLiveData.value == WebDavServerService.State.STOPPED) {
+            confirmPhoneServerStart(context, webDav = true) { WebDavServerService.start(context) }
+        } else WebDavServerService.toggle(context)
     }
 }

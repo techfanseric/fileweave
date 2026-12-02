@@ -8,9 +8,9 @@ import android.os.Handler
 import android.os.Looper
 import java.net.Inet4Address
 
-/** Bonjour TXT records are untrusted hints; TLS pinning still authenticates every connection. */
+/** Discovery records are untrusted hints; TLS pinning authenticates every connection. */
 class BridgeDiscovery(context: Context, private val found: (MacEndpoint) -> Unit,
-                      private val lost: (String) -> Unit, private val failed: () -> Unit) {
+                      private val lost: (MacEndpoint) -> Unit, private val failed: () -> Unit) {
     data class MacEndpoint(val name: String, val host: String, val port: Int, val pin: String) {
         fun config(token: String) = BridgeConfig(host, port, pin, token)
     }
@@ -18,23 +18,42 @@ class BridgeDiscovery(context: Context, private val found: (MacEndpoint) -> Unit
     private val main = Handler(Looper.getMainLooper())
     private val queue = ArrayDeque<NsdServiceInfo>()
     private val seen = mutableSetOf<String>()
+    private val bonjourEndpoints = mutableMapOf<String, MacEndpoint>()
+    private val tailnetEndpoints = mutableSetOf<MacEndpoint>()
+    private val tailnet = TailnetDiscovery(context, { endpoint ->
+        if (tailnetEndpoints.add(endpoint) && endpoint !in bonjourEndpoints.values) found(endpoint)
+    }, { endpoint ->
+        if (tailnetEndpoints.remove(endpoint) && endpoint !in bonjourEndpoints.values) lost(endpoint)
+    })
     private var closed = false
     private var resolving: NsdManager.ResolveListener? = null
-    private val discovery = object : NsdManager.DiscoveryListener {
-        override fun onDiscoveryStarted(type: String) = Unit
+    private val discovery: NsdManager.DiscoveryListener = object : NsdManager.DiscoveryListener {
+        override fun onDiscoveryStarted(type: String) { main.post {
+            if (closed) try { manager.stopServiceDiscovery(discovery) } catch (_: RuntimeException) { }
+        } }
         override fun onDiscoveryStopped(type: String) = Unit
-        override fun onStartDiscoveryFailed(type: String, code: Int) { main.post { if (!closed) { failed(); stop() } } }
+        override fun onStartDiscoveryFailed(type: String, code: Int) { main.post { if (!closed) failed() } }
         override fun onStopDiscoveryFailed(type: String, code: Int) = Unit
         override fun onServiceFound(service: NsdServiceInfo) { main.post {
             if (!closed && seen.size < 32 && seen.add(service.serviceName)) { queue.addLast(service); resolveNext() }
         } }
         override fun onServiceLost(service: NsdServiceInfo) { main.post {
-            if (!closed) { seen.remove(service.serviceName); queue.removeAll { it.serviceName == service.serviceName }; lost(service.serviceName) }
+            if (!closed) {
+                seen.remove(service.serviceName)
+                queue.removeAll { it.serviceName == service.serviceName }
+                bonjourEndpoints.remove(service.serviceName)?.let { if (it !in tailnetEndpoints) lost(it) }
+            }
         } }
     }
     fun start() {
+        tailnet.start()
+        retryBonjour()
+    }
+
+    fun retryBonjour() {
+        if (closed) return
         try { manager.discoverServices("_fileweave._tcp.", NsdManager.PROTOCOL_DNS_SD, discovery) }
-        catch (_: RuntimeException) { failed(); stop() }
+        catch (_: RuntimeException) { failed() }
     }
     @Suppress("DEPRECATION")
     private fun resolveNext() {
@@ -53,10 +72,16 @@ class BridgeDiscovery(context: Context, private val found: (MacEndpoint) -> Unit
                     val host = addresses.filterIsInstance<Inet4Address>().firstOrNull { !it.isLoopbackAddress }?.hostAddress
                     val pin = info.attributes["pin"]?.toString(Charsets.UTF_8)
                     val version = info.attributes["v"]?.toString(Charsets.UTF_8)
-                    if (host != null && pin != null && pin.matches(Regex("[a-f0-9]{64}")) && version == "1" && info.port in 1..65535)
-                        found(MacEndpoint(info.serviceName, host, info.port, pin))
-                    resolveNext()
+                    if (host != null && pin != null && pin.matches(Regex("[a-f0-9]{64}")) && version == "1" && info.port in 1..65535) {
+                        val endpoint = MacEndpoint(info.serviceName, host, info.port, pin)
+                        val previous = bonjourEndpoints.put(info.serviceName, endpoint)
+                        if (previous != endpoint) {
+                            if (previous != null && previous !in tailnetEndpoints) lost(previous)
+                            if (endpoint !in tailnetEndpoints) found(endpoint)
+                        }
+                    }
                 }
+                resolveNext()
             } }
         }
         resolving = callback
@@ -65,6 +90,8 @@ class BridgeDiscovery(context: Context, private val found: (MacEndpoint) -> Unit
     }
     fun stop() {
         closed = true
+        tailnet.stop()
+        bonjourEndpoints.clear()
         queue.clear()
         try { manager.stopServiceDiscovery(discovery) } catch (_: RuntimeException) { }
         if (Build.VERSION.SDK_INT >= 34) resolving?.let {

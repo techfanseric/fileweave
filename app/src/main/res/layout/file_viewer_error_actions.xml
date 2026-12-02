@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent" android:layout_height="wrap_content"
+    android:layout_gravity="center" android:gravity="center" android:orientation="vertical"
+    android:padding="16dp" android:background="?colorSurface" android:visibility="gone">
+    <TextView android:id="@+id/errorMessage"
+        android:layout_width="wrap_content" android:layout_height="wrap_content"
+        android:gravity="center" android:accessibilityLiveRegion="polite"
+        android:textAppearance="?textAppearanceListItem" />
+    <com.google.android.material.button.MaterialButton
+        android:id="@+id/errorRetry" style="@style/Widget.MaterialComponents.Button.TextButton"
+        android:layout_width="wrap_content" android:layout_height="wrap_content" android:minHeight="48dp"
+        android:text="@string/retry" />
+    <com.google.android.material.button.MaterialButton
+        android:id="@+id/errorOpenExternally" style="@style/Widget.MaterialComponents.Button.TextButton"
+        android:layout_width="wrap_content" android:layout_height="wrap_content" android:minHeight="48dp"
+        android:text="@string/fw_file_open_other" />
+    <com.google.android.material.button.MaterialButton
+        android:id="@+id/errorDetails" style="@style/Widget.MaterialComponents.Button.TextButton"
+        android:layout_width="wrap_content" android:layout_height="wrap_content" android:minHeight="48dp"
+        android:text="@string/fw_file_read_info" />
+</LinearLayout>

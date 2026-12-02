@@ -19,10 +19,12 @@ import time
 class Pairing:
     TTL = 120
 
-    def __init__(self, state, pin):
+    def __init__(self, state, pin, on_requests_changed=None):
         self.state, self.pin = Path(state), pin
         self.lock = threading.RLock()
         self.pending, self.last = {}, {}
+        self.on_requests_changed = on_requests_changed
+        self.published_requests = None
         self.path = self.state / 'paired-devices.json'
         self.devices = json.loads(self.path.read_text()) if self.path.exists() else {}
         self.requests = self.state / 'pairing-requests.json'
@@ -47,9 +49,14 @@ class Pairing:
 
     def _publish(self):
         self._prune()
-        self._write(self.requests, [
+        requests = [
             {'id': key, 'name': value['name'], 'address': value['address'], 'code': value['code']}
-            for key, value in self.pending.items() if value['state'] == 'pending'])
+            for key, value in self.pending.items() if value['state'] == 'pending']
+        if requests != self.published_requests:
+            self._write(self.requests, requests)
+            self.published_requests = requests
+            if self.on_requests_changed is not None:
+                self.on_requests_changed()
 
     def start(self, nonce, name, address):
         if not isinstance(nonce, str) or not re.fullmatch(r'[A-Za-z0-9_-]{43}', nonce):
@@ -71,12 +78,17 @@ class Pairing:
             self._publish()
             return 200, {'id': request_id, 'state': 'pending'}
 
-    def poll(self, request_id, nonce):
+    def poll(self, request_id, nonce, *, apply_decisions=True):
         with self.lock:
             self._prune()
             value = self.pending.get(request_id) if isinstance(request_id, str) else None
             if not value or not isinstance(nonce, str) or not hmac.compare_digest(value['nonce'], nonce):
                 return 404, {'error': 'Pairing expired or unavailable'}
+            if apply_decisions and value['state'] == 'pending':
+                # Only a valid enrollment poll needs to process the desktop decision.
+                self.tick()
+                if request_id not in self.pending:
+                    return 404, {'error': 'Pairing expired or unavailable'}
             if value['state'] == 'denied':
                 return 403, {'error': 'Pairing declined'}
             result = {'state': value['state']}
@@ -86,7 +98,7 @@ class Pairing:
 
     def cancel(self, request_id, nonce):
         with self.lock:
-            status, _ = self.poll(request_id, nonce)
+            status, _ = self.poll(request_id, nonce, apply_decisions=False)
             if status not in (200, 403):
                 return 404, {'error': 'Pairing unavailable'}
             self.pending.pop(request_id, None)

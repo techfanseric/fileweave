@@ -6,6 +6,8 @@
         <TextView android:layout_width="match_parent" android:layout_height="wrap_content"
             android:text="@string/fw_view_display" android:labelFor="@id/viewMode" />
         <Spinner android:id="@+id/viewMode" android:layout_width="match_parent" android:layout_height="48dp" />
+        <CheckBox android:id="@+id/viewSingleColumn" android:layout_width="match_parent"
+            android:layout_height="wrap_content" android:minHeight="48dp" android:text="@string/fw_view_single_column" />
         <CheckBox android:id="@+id/viewDetails" android:layout_width="match_parent"
             android:layout_height="wrap_content" android:minHeight="48dp" android:text="@string/fw_show_details" />
         <CheckBox android:id="@+id/viewHidden" android:layout_width="match_parent"

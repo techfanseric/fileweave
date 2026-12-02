@@ -32,6 +32,20 @@ class LanShareKernelTest {
         kernel.handle("$method $target HTTP/1.1\r\n$headers\r\n$body".byteInputStream(), out)
         return out.toString("UTF-8")
     }
+    @Test fun onlyAuthorizedPeerTrafficRenewsIdleDeadline() {
+        var activity = 0
+        val kernel = LanShareKernel("secret", Backend()).apply { onPeerActivity = { activity++ } }
+        request(kernel, target = "/other/")
+        assertEquals(0, activity)
+        request(kernel, target = "/secret/")
+        assertEquals(1, activity)
+        request(kernel)
+        assertTrue(activity >= 3) // Authorized request plus streamed bytes.
+        kernel.active = false
+        val stoppedActivity = activity
+        request(kernel)
+        assertEquals(stoppedActivity, activity)
+    }
     @Test fun rangeSeeksAndCloses() {
         val backend = Backend()
         val response = request(LanShareKernel("secret", backend), headers = "Range: bytes=4-6\r\n")
@@ -168,7 +182,7 @@ class LanShareKernelTest {
         assertTrue(login(kernel, "code=000000").startsWith("HTTP/1.1 403"))
         val allowed = login(kernel, "code=123456")
         assertTrue(allowed.startsWith("HTTP/1.1 303"))
-        assertTrue(allowed.contains("Location: /secret/"))
+        assertTrue(allowed.contains("Location: /123456/"))
         assertTrue(allowed.endsWith("\r\n\r\n"))
     }
     @Test fun malformedRootPostsConsumeGlobalRateBudget() {
@@ -186,7 +200,7 @@ class LanShareKernelTest {
         now = java.util.concurrent.TimeUnit.MINUTES.toNanos(10)
         val stillValid = login(kernel, "code=123456")
         assertTrue(stillValid.startsWith("HTTP/1.1 303"))
-        assertTrue(stillValid.contains("Location: /secret/"))
+        assertTrue(stillValid.contains("Location: /123456/"))
         assertTrue(request(kernel, "/secret/").startsWith("HTTP/1.1 200"))
         assertTrue(request(LanShareKernel("secret", Backend()), "/").startsWith("HTTP/1.1 404"))
     }
@@ -202,16 +216,13 @@ class LanShareKernelTest {
         assertFalse(response.contains("Empty folder"))
         assertTrue(request(kernel, "/secret/unselected").startsWith("HTTP/1.1 404"))
     }
-    @Test fun directCodeGetRedirectsToStrongUrlWithoutServingContentFirst() {
+    @Test fun directCodeGetServesTheShareWithoutExposingTheStrongToken() {
         val kernel = LanShareKernel("secret", Backend(), LanShareManualAccess("123456"))
         kernel.clipboardText = "private clipboard fixture"
-        val response = request(kernel, "/?code=123456")
-        assertTrue(response.startsWith("HTTP/1.1 303"))
-        assertTrue(response.contains("Location: /secret/"))
-        assertTrue(response.contains("Cache-Control: no-store"))
-        assertTrue(response.contains("Referrer-Policy: no-referrer"))
-        assertTrue(response.endsWith("\r\n\r\n"))
-        assertFalse(response.contains("private clipboard fixture"))
+        val response = request(kernel, "/123456/")
+        assertTrue(response.startsWith("HTTP/1.1 200"))
+        assertTrue(response.contains("a+b.txt"))
+        assertFalse(response.contains("/secret/"))
     }
     @Test fun wrongMalformedAndDuplicateCodeQueriesNeverRevealStrongUrl() {
         val queries = listOf("code=000000", "code=123456&code=123456", "code=123456&unused=x",
@@ -239,8 +250,8 @@ class LanShareKernelTest {
         now = java.util.concurrent.TimeUnit.HOURS.toNanos(24)
         val response = request(kernel, "/?code=123456")
         assertTrue(response.startsWith("HTTP/1.1 303"))
-        assertTrue(response.contains("Location: /secret/"))
-        assertTrue(request(kernel, "/secret/").startsWith("HTTP/1.1 200"))
+        assertTrue(response.contains("Location: /123456/"))
+        assertTrue(request(kernel, "/123456/").startsWith("HTTP/1.1 200"))
     }
     @Test fun headCodeQueriesNeverRedeemOrConsumeAttempts() {
         val kernel = LanShareKernel("secret", Backend(), LanShareManualAccess("123456"))
@@ -261,7 +272,7 @@ class LanShareKernelTest {
         assertTrue(request(kernel, "/?code=123456").startsWith("HTTP/1.1 403"))
         val current = request(kernel, "/?code=654321")
         assertTrue(current.startsWith("HTTP/1.1 303"))
-        assertTrue(current.contains("Location: /secret/"))
+        assertTrue(current.contains("Location: /654321/"))
         assertTrue(request(kernel).endsWith("0123456789"))
         assertTrue(request(kernel, "/secret/?clipboard=1").contains("retained snapshot"))
     }

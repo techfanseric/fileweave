@@ -6,7 +6,7 @@ import java.net.URLDecoder
 import java.net.URLEncoder
 import java.util.Locale
 
-/** A read-only, scoped browser share. The unguessable URL is the access grant. */
+/** A read-only, scoped browser share. Browser shares also accept a rate-limited six-digit prefix. */
 class LanShareKernel(
     private val token: String,
     private val backend: Backend,
@@ -20,6 +20,7 @@ class LanShareKernel(
         fun open(path: List<String>, offset: Long): InputStream
     }
     @Volatile var active = true
+    var onPeerActivity: (() -> Unit)? = null
     /** An explicit foreground snapshot, never a callback into Android's clipboard. */
     @Volatile var clipboardText: String? = null
 
@@ -81,7 +82,7 @@ class LanShareKernel(
         if (request.size != 3 || request[0] !in listOf("GET", "HEAD", "POST")) {
             reply(405, text("Read-only share", "只读分享")); return
         }
-        val prefix = "/$token/"
+        val tokenPrefix = "/$token/"
         if (raw == "/" && manualAccess != null) {
             fun login(message: String = "") = page(text("Enter access code", "输入访问码"),
                 "<p>${text("Find the six-digit access code on the phone sharing screen.", "在手机分享页查看六位访问码。")}</p>$message" +
@@ -104,7 +105,8 @@ class LanShareKernel(
             when (manualAccess.authorize(candidate)) {
                 LanShareManualAccess.Result.GRANTED -> {
                     if (!active) { reply(410, text("Share ended", "分享已结束")); return }
-                    head(output, 303, "text/plain", 0, "Location: $prefix\r\n$languageCookie")
+                    onPeerActivity?.invoke()
+                    head(output, 303, "text/plain", 0, "Location: ${manualAccess.accessPath()}\r\n$languageCookie")
                 }
                 LanShareManualAccess.Result.INVALID -> reply(403, login("<p>${text("Invalid access code.", "访问码不正确。")}</p>"))
                 LanShareManualAccess.Result.THROTTLED -> reply(429, login("<p>${text("Too many attempts. Try again in one minute.", "尝试次数过多，请一分钟后重试。")}</p>"), "Retry-After: 60\r\n")
@@ -112,9 +114,22 @@ class LanShareKernel(
             return
         }
         if (request[0] == "POST") { reply(405, text("Read-only share", "只读分享")); return }
-        if (!raw.startsWith(prefix)) { reply(404, text("Not found", "未找到")); return }
+        val code = raw.removePrefix("/").substringBefore('/')
+        val prefix = if (raw.startsWith(tokenPrefix)) {
+            tokenPrefix
+        } else if (manualAccess != null && raw.startsWith('/') && code.matches(Regex("[0-9]{6}"))) {
+            when (manualAccess.authorize(code)) {
+                LanShareManualAccess.Result.GRANTED -> "/$code/"
+                LanShareManualAccess.Result.INVALID -> { reply(403, text("Invalid access code.", "访问码不正确。")); return }
+                LanShareManualAccess.Result.THROTTLED -> {
+                    reply(429, text("Try again in one minute.", "请一分钟后重试。"), "Retry-After: 60\r\n")
+                    return
+                }
+            }
+        } else { reply(404, text("Not found", "未找到")); return }
+        onPeerActivity?.invoke()
         val parts = try {
-            raw.removePrefix(prefix).trimEnd('/').takeIf { it.isNotEmpty() }?.split('/')?.map {
+            raw.removePrefix(prefix.trimEnd('/')).removePrefix("/").trimEnd('/').takeIf { it.isNotEmpty() }?.split('/')?.map {
                 URLDecoder.decode(it.replace("+", "%2B"), "UTF-8")
             }.orEmpty()
         } catch (_: Exception) { reply(400, text("Invalid path", "无效路径")); return }
@@ -195,6 +210,7 @@ class LanShareKernel(
                 if (read < 0) break
                 if (!active || Thread.currentThread().isInterrupted) break
                 output.write(buffer, 0, read)
+                onPeerActivity?.invoke()
                 left -= read
             }
         }

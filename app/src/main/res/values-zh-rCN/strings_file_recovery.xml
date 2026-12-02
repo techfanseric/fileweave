@@ -1,0 +1,52 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="fw_recent_scope_folder_required">请至少添加一个要包含的目录。</string>
+    <string name="fw_file_startup">启动时打开</string>
+    <string-array name="fw_file_startup_entries">
+        <item>最近文件</item>
+        <item>上次浏览的本地文件夹</item>
+        <item>默认文件夹</item>
+    </string-array>
+    <string name="fw_recent_scoped_title">最近文件 · %1$s</string>
+    <plurals name="fw_recent_scope_include_count">
+        <item quantity="other">仅包含 %d 个目录</item>
+    </plurals>
+    <plurals name="fw_recent_scope_exclude_count">
+        <item quantity="other">排除 %d 个目录</item>
+    </plurals>
+    <plurals name="fw_recent_select_loaded">
+        <item quantity="other">选择已加载的 %d 项</item>
+    </plurals>
+    <string name="fw_recent_clear_filters">清除搜索和筛选</string>
+    <string name="fw_recent_open_downloads">打开下载</string>
+    <string name="fw_recent_scope_manage">管理目录范围</string>
+    <string name="fw_recent_empty_index_hint">新文件可能需要一点时间才会收录。可打开下载目录，或调整这里显示的目录。</string>
+    <string name="fw_recent_empty_scoped_hint">当前范围内没有已收录文件。可调整范围或打开下载目录。</string>
+    <string name="fw_file_access_needed">授予文件访问权限后可查看这些文件。</string>
+    <string name="fw_file_access_grant">授予文件访问权限</string>
+    <string name="fw_file_read_permission">此位置的访问权限不足。</string>
+    <string name="fw_file_read_missing">此项目已不在原来的位置。</string>
+    <string name="fw_file_read_network">暂时无法访问远程位置。请检查网络后重试。</string>
+    <string name="fw_file_read_unsupported">这里无法读取此文件格式或执行此操作。</string>
+    <string name="fw_file_read_failure">暂时无法读取。请重试或检查文件来源。</string>
+    <string name="fw_file_read_document_failure">无法打开此 PDF。文件可能受密码保护或已损坏。</string>
+    <string name="fw_file_read_text_too_large">此文本文件超出内置编辑器支持的大小。</string>
+    <string name="fw_server_connect_failure">连接失败。请检查服务器地址、端口和登录信息。</string>
+    <string name="fw_server_connect_permission">服务器拒绝了访问。请检查登录信息和共享权限。</string>
+    <string name="fw_server_connect_certificate">无法验证服务器身份。请核对证书后重试。</string>
+    <string name="fw_file_read_info">技术详情</string>
+    <string name="fw_file_open_other">用其他应用打开</string>
+    <string name="fw_file_delete_permanent">永久删除</string>
+    <string name="fw_file_delete_permanent_title">此操作无法撤销</string>
+    <plurals name="fw_file_delete_completed">
+        <item quantity="other">已永久删除 %d 项</item>
+    </plurals>
+    <string name="fw_file_delete_incomplete">已删除 %2$d 个所选项目中的 %1$d 项。请检查剩余项目后重试。</string>
+    <string name="fw_file_delete_stopped">删除已停止。已删除 %2$d 个所选项目中的 %1$d 项。</string>
+    <string name="fw_vault_export_pending_name">待继续导出：%1$s</string>
+    <string name="fw_vault_export_plaintext_hint">明文副本将保存到所选位置。</string>
+    <string name="fw_vault_export_unlock_continue">解锁并导出</string>
+    <string name="fw_vault_export_biometric_continue">使用生物识别并导出</string>
+    <string name="fw_vault_export_cancel">取消导出</string>
+    <string name="fw_vault_export_continue">继续导出</string>
+</resources>

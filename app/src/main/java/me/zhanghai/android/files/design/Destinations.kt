@@ -47,12 +47,34 @@ fun DevicesDestination() {
                 }), R.drawable.computer_icon_white_24dp,
                 onClick = { open(BridgeActivity::class.java) })
         }
+        macPairingItems(state)
         if (state?.connected != true) item { StatusLine(stringResource(R.string.fw_redesign_device_hint)) }
         item { SectionTitle(stringResource(R.string.fw_redesign_sharing)) }
         item { ContentRow(stringResource(R.string.fw_lan_share), icon = R.drawable.file_icon_white_24dp, onClick = { open(LanShareActivity::class.java) }) }
         item { ContentRow(stringResource(R.string.fw_clipboard_title), icon = R.drawable.clipboard_icon_white_24dp, onClick = { open(ClipboardActivity::class.java) }) }
         item { ContentRow(stringResource(R.string.fw_folder_bridge_title), icon = R.drawable.audio_icon_white_24dp, onClick = { open(FolderBridgeActivity::class.java) }) }
 
+    }
+}
+
+internal fun androidx.compose.foundation.lazy.LazyListScope.macPairingItems(state: BridgeConnectionService.State?) {
+    if (state == null || state.connected) return
+    if (state.phase == BridgeConnectionService.Phase.PAIRING) {
+        state.pairingName?.let { name -> item { SectionTitle(name) } }
+        state.pairingCode?.let { code ->
+            item { SectionTitle(code) }
+            item { StatusLine(stringResource(if (state.phoneConfirmed) R.string.fw_pair_waiting_approval else R.string.fw_pair_compare)) }
+            if (!state.phoneConfirmed) item {
+                PrimaryAction(stringResource(R.string.fw_pair_confirm)) { BridgeConnectionService.confirmPairingCode() }
+            }
+        }
+        item { ContentRow(stringResource(android.R.string.cancel), onClick = { BridgeConnectionService.cancelPairingRequest() }) }
+    } else {
+        state.pairingIssue?.let { issue -> item { StatusLine(stringResource(issue)) } }
+        items(state.nearbyMacs, key = { "pair:$it" }) { name ->
+            ContentRow(name, stringResource(R.string.fw_pair_choose), R.drawable.computer_icon_white_24dp,
+                onClick = { BridgeConnectionService.pairWith(name) })
+        }
     }
 }
 

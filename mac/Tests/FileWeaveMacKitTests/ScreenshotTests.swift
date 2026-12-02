@@ -24,7 +24,7 @@ final class ScreenshotTests: XCTestCase {
     }
 
     @MainActor
-    func testCopyUsesOriginalPixelDimensionsAndDoesNotModifySystemClipboard() throws {
+    func testCopyPNGAndJPEGUseOriginalPixelDimensions() throws {
         let rep = try XCTUnwrap(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 2000, pixelsHigh: 1000, bitsPerSample: 8,
                                                samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0))
         let file = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).png")
@@ -32,11 +32,19 @@ final class ScreenshotTests: XCTestCase {
         try XCTUnwrap(rep.representation(using: .png, properties: [:])).write(to: file)
         let board = NSPasteboard(name: .init("FileWeave.ScreenshotTest.\(UUID())"))
         defer { board.releaseGlobally() }
-        try ScreenshotClipboard.copy(url: file, to: board)
+        try ImageClipboard.copy(url: file, to: board)
         let copied = try XCTUnwrap(board.data(forType: .png))
         let bitmap = try XCTUnwrap(NSBitmapImageRep(data: copied))
         XCTAssertEqual(bitmap.pixelsWide, 2000); XCTAssertEqual(bitmap.pixelsHigh, 1000)
-        XCTAssertNotNil(board.data(forType: .tiff))
+        let jpeg = file.deletingPathExtension().appendingPathExtension("jpg")
+        defer { try? FileManager.default.removeItem(at: jpeg) }
+        try XCTUnwrap(rep.representation(using: .jpeg, properties: [:])).write(to: jpeg)
+        try ImageClipboard.copy(url: jpeg, to: board)
+        let tiff = try XCTUnwrap(board.data(forType: .tiff))
+        let jpegBitmap = try XCTUnwrap(NSBitmapImageRep(data: tiff))
+        XCTAssertEqual(jpegBitmap.pixelsWide, 2000)
+        XCTAssertEqual(jpegBitmap.pixelsHigh, 1000)
+        XCTAssertNil(board.data(forType: .string))
     }
     func testRecordingSharingOffIsDifferentFromEmptyRecordingList() throws {
         let result = try FileWeaveFolderSource.snapshot(fromTree: Data(#"{"ok":true,"enabled":false,"items":[]}"#.utf8))

@@ -36,7 +36,7 @@ import me.zhanghai.android.files.util.getTextArray
 import me.zhanghai.android.files.util.hideTextInputLayoutErrorOnTextChange
 import me.zhanghai.android.files.util.isReady
 import me.zhanghai.android.files.util.setResult
-import me.zhanghai.android.files.util.showToast
+import me.zhanghai.android.files.util.showServerConnectionFailure
 import me.zhanghai.android.files.util.takeIfNotEmpty
 import me.zhanghai.android.files.util.viewModels
 import java.net.URI
@@ -257,9 +257,8 @@ class EditWebDavServerFragment : Fragment() {
             }
             is ActionState.Error -> {
                 val throwable = state.throwable
-                throwable.printStackTrace()
-                showToast(throwable.toString())
                 viewModel.finishConnecting()
+                requireContext().showServerConnectionFailure(throwable, ::connectAndAdd)
             }
         }
     }

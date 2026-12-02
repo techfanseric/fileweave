@@ -14,6 +14,7 @@
             <item android:id="@+id/action_share_send" android:title="@string/fw_file_share_send">
                 <menu>
                     <item android:id="@+id/action_fw_send_mac" android:title="@string/fw_bridge_send_action" />
+                    <item android:id="@+id/action_fw_upload_mac" android:title="@string/fw_send_file_to_mac_downloads" />
                     <item android:id="@+id/action_lan_share" android:title="@string/fw_lan_share" />
                     <item android:id="@+id/action_share" android:orderInCategory="100" android:title="@string/fw_file_share_other_apps" app:showAsAction="never" />
                 </menu>

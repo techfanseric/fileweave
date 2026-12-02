@@ -67,6 +67,21 @@ final class LocalizationTests: XCTestCase {
         }
     }
 
+    func testTransferHistoryTitleIncludesLocalizedTime() {
+        let now = Date()
+        let entry = TransferHistoryEntry(id: "transfer", time: now.timeIntervalSince1970,
+            name: "report.txt", path: nil, status: "completed", source: "phone")
+        let expectedTime = DateFormatter.localizedString(from: now, dateStyle: .none, timeStyle: .short)
+        XCTAssertEqual(entry.displayTime, expectedTime)
+        XCTAssertTrue(entry.title.contains("report.txt"))
+        XCTAssertTrue(entry.title.contains(expectedTime))
+
+        let older = TransferHistoryEntry(id: "older", time: 0,
+            name: "archive.zip", path: nil, status: "failed", source: "phone")
+        XCTAssertEqual(older.displayTime,
+            DateFormatter.localizedString(from: Date(timeIntervalSince1970: 0), dateStyle: .short, timeStyle: .short))
+    }
+
     private func placeholders(_ text: String) -> [String] {
         let expression = try! NSRegularExpression(pattern: #"\{\d+\}"#)
         return expression.matches(in: text, range: NSRange(text.startIndex..., in: text))

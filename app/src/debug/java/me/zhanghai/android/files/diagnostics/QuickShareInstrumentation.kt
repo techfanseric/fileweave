@@ -3,8 +3,13 @@ package me.zhanghai.android.files.diagnostics
 import android.app.Instrumentation
 import android.content.Intent
 import android.os.Bundle
+import java8.nio.file.Paths
+import kotlinx.coroutines.runBlocking
+import me.zhanghai.android.files.R
 import me.zhanghai.android.files.bridge.ShareToMacActivity
 import me.zhanghai.android.files.bridge.SendClipboardActivity
+import me.zhanghai.android.files.folderbridge.FolderBridgeFileBackend
+import me.zhanghai.android.files.folderbridge.TranscriptFiles
 import me.zhanghai.android.files.folderbridge.TranscriptStore
 import java.io.File
 import java.security.MessageDigest
@@ -25,23 +30,52 @@ class QuickShareInstrumentation : Instrumentation() {
             val privateEntry = targetContext.packageManager.getActivityInfo(
                 android.content.ComponentName(targetContext, SendClipboardActivity::class.java), 0)
             check(!privateEntry.exported)
-            TranscriptStore.save(targetContext, path, "生成的测试文本")
-            check(TranscriptStore.list(targetContext).single { it.first == path }.second == "生成的测试文本")
-            TranscriptStore.save(targetContext, path, "替换后的测试文本")
-            check(TranscriptStore.list(targetContext).single { it.first == path }.second == "替换后的测试文本")
+            val backend = FolderBridgeFileBackend(targetContext.cacheDir)
+            TranscriptStore.save(targetContext, backend, path, "生成的测试文本", digest = null)
+            check(TranscriptStore.list(targetContext).single { it.path == path }.text == "生成的测试文本")
+            TranscriptStore.save(targetContext, backend, path, "替换后的测试文本", digest = null)
+            check(TranscriptStore.list(targetContext).single { it.path == path }.text == "替换后的测试文本")
+            verifyPlayerTranscript(backend, path)
             me.zhanghai.android.files.folderbridge.FolderBridgeSettings.getTreeUri(targetContext)
             verifyScopedFiles(targetContext)
             runOnMainSync {
                 val switches = me.zhanghai.android.files.navigation.navigationItems.filterNotNull()
                     .filter { it.switchChecked != null }
-                check(switches.size == 4)
+                val titles = switches.map { it.getTitle(targetContext) }
+                for (title in listOf(R.string.fw_navigation_mac_shared, R.string.fw_folder_bridge_title,
+                    R.string.fw_share_this_phone_ftp, R.string.fw_share_this_phone_webdav)) {
+                    check(targetContext.getString(title) in titles)
+                }
             }
-            finish(0, Bundle().apply { putString("result", "PASS: share targets, private clipboard entry, transcript persistence/idempotence, four direct sharing switches, real scoped file range/symlink/revocation checks") })
+            finish(0, Bundle().apply { putString("result", "PASS: share targets, private clipboard entry, legacy transcript updates, player transcript matching and replacement, direct sharing switches, scoped file checks") })
         } catch (error: Throwable) {
             finish(1, Bundle().apply { putString("result", "FAIL: ${error.stackTraceToString()}") })
         } finally {
             val name = MessageDigest.getInstance("SHA-256").digest(path.toByteArray()).joinToString("") { "%02x".format(it) }
             File(targetContext.filesDir, "transcripts/$name.json").delete()
+        }
+    }
+
+    private fun verifyPlayerTranscript(backend: FolderBridgeFileBackend, path: String) {
+        val audio = File(targetContext.cacheDir, path).canonicalFile
+        val bytes = "FileWeave test audio".toByteArray()
+        val digest = MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+        val key = TranscriptFiles.destinationKey(path, audio.path, digest)
+        val entry = TranscriptFiles(File(targetContext.filesDir, "transcripts")).file(key)
+        try {
+            audio.writeBytes(bytes)
+            TranscriptStore.save(targetContext, backend, path, "测试转录", digest)
+            runBlocking {
+                val track = Paths.get(audio.path)
+                check(TranscriptStore.match(targetContext, track) == key)
+                check(TranscriptStore.read(targetContext, key)?.text == "测试转录")
+                audio.appendText("revision")
+                check(TranscriptStore.match(targetContext, track) == null)
+            }
+        } finally {
+            audio.delete()
+            entry.delete()
+            entry.parentFile?.delete()
         }
     }
 }

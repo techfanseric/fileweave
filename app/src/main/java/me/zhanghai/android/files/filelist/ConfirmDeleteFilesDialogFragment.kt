@@ -45,8 +45,9 @@ class ConfirmDeleteFilesDialogFragment : AppCompatDialogFragment() {
             getQuantityString(messageRes, files.size, files.size)
         }
         return MaterialAlertDialogBuilder(requireContext(), theme)
+            .setTitle(R.string.fw_file_delete_permanent_title)
             .setMessage(message)
-            .setPositiveButton(android.R.string.ok) { _, _ -> listener.deleteFiles(files) }
+            .setPositiveButton(R.string.fw_file_delete_permanent) { _, _ -> listener.deleteFiles(files) }
             .setNegativeButton(android.R.string.cancel, null)
             .create()
     }

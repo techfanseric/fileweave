@@ -29,9 +29,33 @@ import okio.BufferedSink
 import org.json.JSONObject
 
 /** User-approved pairing binds the exact self-signed certificate, host and bearer credential. */
-data class BridgeConfig(val host: String, val port: Int, val pin: String, val token: String) {
+data class BridgeConfig(val host: String, val port: Int, val pin: String, val token: String,
+                        val lanHost: String? = null, val tailnetHost: String? = null) {
     fun json() = JSONObject().put("host", host).put("port", port).put("pin", pin).put("token", token)
+        .put("lanHost", lanHost).put("tailnetHost", tailnetHost)
+
+    /** Keep the active route first when Bonjour is absent. Every route uses the same approved pin. */
+    internal fun routes(discovered: Collection<BridgeDiscovery.MacEndpoint>): List<BridgeConfig> {
+        val nearby = discovered.filter { it.pin == pin }.sortedBy { isTailnetIPv4(it.host) }
+            .map { copy(host = it.host, port = it.port) }
+        return (nearby + this + listOfNotNull(tailnetHost, lanHost).map { copy(host = it) })
+            .distinctBy { it.host to it.port }
+    }
+
+    /** Only called after a pinned, authenticated status response. */
+    internal fun rememberRoute(previous: BridgeConfig?, advertisedTailnetHost: String?): BridgeConfig =
+        copy(lanHost = host.takeUnless(::isTailnetIPv4) ?: previous?.host?.takeUnless(::isTailnetIPv4) ?: lanHost,
+            tailnetHost = advertisedTailnetHost?.takeIf(::isTailnetIPv4) ?: host.takeIf(::isTailnetIPv4) ?: tailnetHost)
+
     companion object {
+        internal fun isTailnetIPv4(host: String): Boolean {
+            val parts = host.split('.')
+            if (parts.size != 4 || parts[0] != "100") return false
+            val octets = parts.map { it.toIntOrNull()?.takeIf { n -> n in 0..255 && n.toString() == it } ?: return false }
+            return octets[1] in 64..127
+        }
+        private fun isValidHost(host: String) = host.isNotBlank() && host.length <= 253 &&
+            host.none { it.isWhitespace() || it in "/\\@?#" }
         fun parse(uri: String): BridgeConfig {
             val parsed = Uri.parse(uri.trim())
             require(parsed.scheme == "fileweave" && parsed.host == "pair")
@@ -40,8 +64,10 @@ data class BridgeConfig(val host: String, val port: Int, val pin: String, val to
                 .put("pin", parsed.getQueryParameter("pin")).put("token", parsed.getQueryParameter("token")))
         }
         fun fromJson(json: JSONObject): BridgeConfig {
-            val value = BridgeConfig(json.getString("host"), json.getInt("port"), json.getString("pin"), json.getString("token"))
-            require(value.host.isNotBlank() && value.host.length <= 253 && value.host.none { it.isWhitespace() || it in "/\\@?#" })
+            val value = BridgeConfig(json.getString("host"), json.getInt("port"), json.getString("pin"), json.getString("token"),
+                (json.opt("lanHost") as? String)?.takeIf(::isValidHost),
+                (json.opt("tailnetHost") as? String)?.takeIf(::isTailnetIPv4))
+            require(isValidHost(value.host))
             require(value.port in 1..65535 && value.pin.matches(Regex("[a-f0-9]{64}")))
             require(value.token.matches(Regex("[A-Za-z0-9_-]{40,128}")))
             return value
@@ -85,6 +111,7 @@ object BridgeStore {
 }
 
 class BridgeClient(val config: BridgeConfig) {
+    @Volatile private var closed = false
     val http: OkHttpClient
     init {
         val trust = object : X509TrustManager {
@@ -100,6 +127,10 @@ class BridgeClient(val config: BridgeConfig) {
         }
         val tls = SSLContext.getInstance("TLS").apply { init(null, arrayOf(trust), SecureRandom()) }
         http = OkHttpClient.Builder().sslSocketFactory(tls.socketFactory, trust)
+            .addInterceptor { chain ->
+                if (closed) throw IOException("Connection stopped")
+                chain.proceed(chain.request())
+            }
             .hostnameVerifier { hostname, session ->
                 hostname.equals(config.host, true) && try {
                     trust.checkServerTrusted(arrayOf(session.peerCertificates[0] as X509Certificate), "RSA"); true
@@ -112,14 +143,35 @@ class BridgeClient(val config: BridgeConfig) {
         .apply { name?.let { addQueryParameter("name", it) } }.build()
     fun request(endpoint: String, name: String? = null) = Request.Builder().url(url(endpoint, name))
         .header("Authorization", "Bearer ${config.token}")
-    fun json(endpoint: String): JSONObject = readJson(http.newCall(request(endpoint).build()).execute())
+    fun json(endpoint: String, timeoutSeconds: Long? = null): JSONObject {
+        val call = http.newCall(request(endpoint).build())
+        timeoutSeconds?.let { call.limitControlTimeout(it) }
+        return readJson(call.execute())
+    }
+    fun sharedMacName(): String {
+        val call = http.newCall(request("status").get().build())
+        call.limitControlTimeout(3)
+        return readJson(call.execute()).getString("name")
+    }
+    /** Probe without creating a pairing request when the same Mac advertises two routes. */
+    fun reachableForPairing(): Boolean {
+        val call = http.newCall(Request.Builder().url(url("status")).build())
+        call.limitControlTimeout(4)
+        return call.execute().use { it.code == 401 || it.isSuccessful }
+    }
     fun pairingRequest(endpoint: String, payload: JSONObject): JSONObject {
         require(endpoint == "pair/start" || endpoint == "pair/poll" || endpoint == "pair/cancel")
         val body = payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType())
         // Enrollment endpoints carry only an ephemeral nonce, never the saved bearer credential.
         val call = http.newCall(Request.Builder().url(url(endpoint)).post(body).build())
-        call.timeout().timeout(5, TimeUnit.SECONDS)
+        call.limitControlTimeout(5)
         return readJson(call.execute())
+    }
+
+    private fun okhttp3.Call.limitControlTimeout(lanSeconds: Long) {
+        // A new TCP + TLS connection via a Tailscale relay can take several round trips.
+        val seconds = if (BridgeConfig.isTailnetIPv4(config.host)) maxOf(lanSeconds, 12L) else lanSeconds
+        timeout().timeout(seconds, TimeUnit.SECONDS)
     }
     private fun readJson(response: okhttp3.Response): JSONObject = response.use {
         if (!response.isSuccessful) throw BridgeHttpException(response.code)
@@ -137,11 +189,16 @@ class BridgeClient(val config: BridgeConfig) {
             JSONObject(String(output.toByteArray(), Charsets.UTF_8))
         }
     }
-    fun highlightSelection() {
+    fun highlightSelection(): String? {
         val body = "{}".toRequestBody("application/json".toMediaType())
-        http.newCall(request("highlight").post(body).build()).execute().use {
-            if (!it.isSuccessful) throw IOException("Unable to highlight selection")
-        }
+        return readJson(http.newCall(request("highlight").post(body).build()).execute())
+            .optString("id").takeIf { it.matches(Regex("[a-f0-9]{32}")) }
+    }
+    fun highlightShown(id: String): Boolean {
+        val statusUrl = url("highlight").newBuilder().addQueryParameter("id", id).build()
+        val call = http.newCall(request("highlight").url(statusUrl).get().build())
+        call.limitControlTimeout(3)
+        return readJson(call.execute()).optString("state") == "shown"
     }
     fun sendClipboard(text: String) {
         require(text.toByteArray().size <= 256 * 1024 - 1024)
@@ -151,6 +208,7 @@ class BridgeClient(val config: BridgeConfig) {
     fun upload(name: String, input: java.io.InputStream) {
         val body = object : RequestBody() {
             override fun contentType() = "application/octet-stream".toMediaType()
+            override fun isOneShot() = true
             override fun writeTo(sink: BufferedSink) {
                 val buffer = ByteArray(128 * 1024)
                 var total = 0L
@@ -164,7 +222,7 @@ class BridgeClient(val config: BridgeConfig) {
                 }
             }
         }
-        http.newCall(request("file", name).post(body).build()).execute().use { if (!it.isSuccessful) throw IOException("File transfer failed: ${it.code}") }
+        http.newCall(request("file", name).post(body).build()).execute().use { if (!it.isSuccessful) throw BridgeHttpException(it.code) }
     }
     fun download(name: String, output: java.io.OutputStream) {
         http.newCall(request("file", name).build()).execute().use { response ->
@@ -174,6 +232,7 @@ class BridgeClient(val config: BridgeConfig) {
         }
     }
     fun close() {
+        closed = true
         // TLS shutdown can write close_notify to the socket, including during recovery or
         // Activity destruction. Keep both cancellation and socket eviction off the UI thread.
         cleanupExecutor.execute {

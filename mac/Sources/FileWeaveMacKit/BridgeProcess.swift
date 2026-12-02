@@ -7,63 +7,128 @@ public enum BridgeAvailability: Equatable {
     case discoveryFailed
 }
 
-/// bridge.py 所在目录与运行期状态目录的统一出口。
-///
-/// 这套路径刻意**跟着源码走**而不是跟着 .app 走：bridge.py / pairing.py /
-/// .state 都留在仓库的 mac/ 目录里（开发者一键运行、日志和配对数据
-/// 始终在看得见的地方）。`#filePath` 是编译期常量，指向本文件在源码
-/// 树里的绝对位置，往上三级正好是 mac/ —— 无论 .app 被组装到哪里，
-/// 运行时都找得到同一份 bridge.py 和 .state。
+/// Installed programs and their CLI use the same bundle resources and user state.
 enum MacPaths {
-    /// mac/ 目录（bridge.py、pairing.py、.state 都在这里）
     static let base = URL(fileURLWithPath: #filePath)
-        .deletingLastPathComponent()   // …/mac/Sources/FileWeaveMacKit
-        .deletingLastPathComponent()   // …/mac/Sources
-        .deletingLastPathComponent()   // …/mac
-    /// bridge.py 的运行期状态目录（与 bridge.py 的 --state 一致）
-    static let state = base.appendingPathComponent(".state", isDirectory: true)
-    /// 已配对设备记录，由 pairing.py 写入（结构见 pairing.py，0600）
+        .deletingLastPathComponent()
+        .deletingLastPathComponent()
+        .deletingLastPathComponent()
+
+    static let bundleResources: URL? = {
+        if let resourceURL = Bundle.main.resourceURL, hasRuntime(at: resourceURL) {
+            return resourceURL
+        }
+        guard let executable = Bundle.main.executableURL else { return nil }
+        let candidate = executable.resolvingSymlinksInPath()
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Resources", isDirectory: true)
+        return hasRuntime(at: candidate) ? candidate : nil
+    }()
+
+    private static func hasRuntime(at resourceURL: URL) -> Bool {
+        FileManager.default.fileExists(atPath: resourceURL.appendingPathComponent("BridgeRuntime/bridge.py").path)
+    }
+
+    static var runtime: URL {
+        bundleResources?.appendingPathComponent("BridgeRuntime", isDirectory: true) ?? base
+    }
+
+    static var pythonExecutables: [String] {
+        let bundled = runtime.appendingPathComponent("python/bin/python3").path
+        if bundleResources != nil { return [bundled] }
+        return ["/opt/homebrew/bin/python3", "/usr/local/bin/python3", "/usr/bin/python3"]
+    }
+
+    static let legacyState = base.appendingPathComponent(".state", isDirectory: true)
+    static let state: URL = {
+        guard bundleResources != nil else { return legacyState }
+        let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support")
+        return support.appendingPathComponent("FileWeave/Bridge", isDirectory: true)
+    }()
+
+    static func migrateBridgeState(from legacy: URL, to destination: URL) throws {
+        let manager = FileManager.default
+        guard legacy != destination,
+              manager.fileExists(atPath: legacy.path),
+              !manager.fileExists(atPath: destination.path) else { return }
+
+        let parent = destination.deletingLastPathComponent()
+        let temporary = parent.appendingPathComponent(".bridge-migration-\(UUID().uuidString)", isDirectory: true)
+        try manager.createDirectory(at: temporary, withIntermediateDirectories: true,
+                                    attributes: [.posixPermissions: 0o700])
+        defer { try? manager.removeItem(at: temporary) }
+        let items = try manager.contentsOfDirectory(at: legacy, includingPropertiesForKeys: nil)
+        let transient: Set<String> = [
+            ".DS_Store", "active-peers.json", "highlight.json", "highlight-ack.json",
+            "pairing-requests.json", "pairing-decisions", "pairing.json"
+        ]
+        for item in items where !transient.contains(item.lastPathComponent) {
+            try manager.copyItem(at: item, to: temporary.appendingPathComponent(item.lastPathComponent))
+        }
+        do {
+            try manager.moveItem(at: temporary, to: destination)
+        } catch let error as CocoaError where error.code == .fileWriteFileExists {
+            // Another bundle process completed the atomic migration first.
+        }
+    }
+
+    static var downloads: URL {
+        FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
+            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Downloads", isDirectory: true)
+    }
+
     static var pairedDevices: URL { state.appendingPathComponent("paired-devices.json") }
 }
 
-/// bridge.py 子进程监管 + Bonjour 发布 + 配对批准弹窗。
-///
-/// 从原 MenuBar.swift 原样提取：行为一个没动 ——
-/// - 子进程死了按 1→2→4…→30 秒退避拉起，稳定跑 30 秒后退避归零；
-/// - pairing.json 变化（pin:port 变）时重新发布 `_fileweave._tcp.`，
-///   TXT 带 v/pin；发布失败 30 秒后重试；
-/// - 每秒轮询 pairing-requests.json，有新请求就弹 NSAlert，
-///   决定写进 .state/pairing-decisions/<id>.json；
-/// - 状态行（「正在自动连接手机」等）通过 `statusLine` 暴露给 UI。
+/// Supervises the TLS listener and publishes Bonjour. The helper signals changes over a pipe,
+/// so there is no file polling while waiting for a phone.
 @MainActor
 public final class BridgeProcess: NSObject, ObservableObject, NetServiceDelegate {
-
-    /// 状态行文案。右键菜单和面板顶部共用这一份。
     @Published public private(set) var highlightID = ""
     public private(set) var highlightDevice: String?
     @Published public private(set) var statusLine = L("FileWeave · 正在自动连接手机")
-    /// 状态行的悬浮说明（发布成功/失败时各有一句指引）
     @Published public private(set) var statusToolTip: String?
     @Published public private(set) var availability: BridgeAvailability = .starting
     @Published public private(set) var showingApproval = false
+    @Published public private(set) var connectedPhoneID: String?
 
+    // Android's connected loop contacts this server every five seconds. Allow missed ticks
+    // without keeping Mac-side polling alive after the phone has stopped or left the network.
+    private let phoneTimeout: TimeInterval
+
+    private let state: URL
+    private let downloads: URL
+    private let port: UInt16
+    private let legacyState: URL?
     private var languageObserver: NSObjectProtocol?
     private var process: Process?
+    private var events: FileHandle?
     private var discovery: NetService?
-    private var discoveryIdentity: String?
-    private var pairingTimer: Timer?
     private var shownRequests = Set<String>()
     private var shuttingDown = false
-    private var nextStart = Date.distantPast
     private var restartDelay: TimeInterval = 1
     private var startedAt = Date.distantPast
-    private var nextPublish = Date.distantPast
+    private var restartTask: Task<Void, Never>?
+    private var publicationTask: Task<Void, Never>?
+    private var phoneExpiry: Task<Void, Never>?
+    private var acknowledgedHighlightID: String?
 
-    public override init() {
+    public override convenience init() {
+        self.init(state: MacPaths.state, downloads: MacPaths.downloads, port: 8787,
+                  legacyState: MacPaths.bundleResources == nil ? nil : MacPaths.legacyState)
+    }
+
+    init(state: URL, downloads: URL, port: UInt16, phoneTimeout: TimeInterval = 20, legacyState: URL? = nil) {
+        self.state = state
+        self.downloads = downloads
+        self.port = port
+        self.legacyState = legacyState
+        self.phoneTimeout = phoneTimeout
         super.init()
         if DebugPreview.isEnabled {
             statusLine = L("FileWeave · 自动连接已就绪")
-            statusToolTip = L("同一局域网内的手机会自动发现并连接。")
+            statusToolTip = L("打开手机上的 FileWeave。两端可连接同一局域网，也可用同一账号连接 Tailscale。")
             availability = .ready
         }
         languageObserver = NotificationCenter.default.addObserver(forName: .fileWeaveLanguageChanged, object: nil, queue: .main) { [weak self] _ in
@@ -75,96 +140,175 @@ public final class BridgeProcess: NSObject, ObservableObject, NetServiceDelegate
         }
     }
 
-    // MARK: 生命周期
-
     public func start() {
+        guard !shuttingDown, process == nil, restartTask == nil else { return }
         startServer()
-        let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.pollEnrollment() }
-        }
-        RunLoop.main.add(timer, forMode: .common)
-        pairingTimer = timer
     }
 
-    /// applicationWillTerminate 时调用：停轮询、收 Bonjour、掐子进程
     public func shutdown() {
         shuttingDown = true
-        pairingTimer?.invalidate()
-        stopServer()
+        restartTask?.cancel()
+        let child = process
+        resetServerState()
+        if child?.isRunning == true { child?.terminate(); child?.waitUntilExit() }
     }
-
-    // MARK: 子进程监管
 
     private func startServer() {
-        if shuttingDown || process?.isRunning == true || Date() < nextStart { return }
-        nextStart = Date().addingTimeInterval(restartDelay)
-        restartDelay = min(restartDelay * 2, 30)
         do {
-            try FileManager.default.createDirectory(at: MacPaths.state, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-            let executable = ["/opt/homebrew/bin/python3", "/usr/local/bin/python3", "/usr/bin/python3"].first { FileManager.default.isExecutableFile(atPath: $0) }!
+            if let legacyState { try MacPaths.migrateBridgeState(from: legacyState, to: state) }
+            try FileManager.default.createDirectory(at: state, withIntermediateDirectories: true,
+                                                    attributes: [.posixPermissions: 0o700])
+            guard let executable = MacPaths.pythonExecutables.first(where: FileManager.default.isExecutableFile(atPath:)) else {
+                throw CocoaError(.fileNoSuchFile)
+            }
             let child = Process()
             child.executableURL = URL(fileURLWithPath: executable)
-            child.arguments = [MacPaths.base.appendingPathComponent("bridge.py").path, "--state", MacPaths.state.path]
-            let logURL = MacPaths.state.appendingPathComponent("server.log")
-            if !FileManager.default.fileExists(atPath: logURL.path) { FileManager.default.createFile(atPath: logURL.path, contents: nil) }
-            let log = try FileHandle(forWritingTo: logURL)
-            log.seekToEndOfFile()
-            child.standardOutput = log
-            child.standardError = log
-            try child.run()
-            process = child
-            startedAt = Date()
-        } catch {
-            statusLine = L("FileWeave · 连接恢复中")
-            statusToolTip = nil
-            availability = .recovering
-            discoveryLog("Service start failed; automatic retry scheduled")
-        }
-    }
-
-    private func stopServer() {
-        discovery?.stop(); discovery = nil; discoveryIdentity = nil; shownRequests.removeAll()
-        if process?.isRunning == true { process?.terminate(); process?.waitUntilExit() }
-        process = nil
-    }
-
-    // MARK: Bonjour 发布 + 配对批准轮询
-
-    private func pollEnrollment() {
-        guard process?.isRunning == true else {
-            discovery?.stop(); discovery = nil; discoveryIdentity = nil
-            statusLine = L("FileWeave · 连接恢复中")
-            statusToolTip = nil
-            availability = .recovering
-            startServer()
-            return
-        }
-        if let data = try? Data(contentsOf: MacPaths.state.appendingPathComponent("highlight.json")),
-           let event = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-           let id = event["id"] as? String, let time = event["time"] as? Double,
-           id != highlightID, Date().timeIntervalSince1970 - time < 120 {
-            highlightDevice = event["device"] as? String
-            highlightID = id
-        }
-        if Date().timeIntervalSince(startedAt) >= 30 { restartDelay = 1 }
-        if let data = try? Data(contentsOf: MacPaths.state.appendingPathComponent("pairing.json")),
-           let info = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-           let port = info["port"] as? Int32, let pin = info["pin"] as? String {
-            let identity = "\(pin):\(port)"
-            if discoveryIdentity != identity && Date() >= nextPublish {
-                discovery?.stop()
-                availability = .starting
-                let service = NetService(domain: "local.", type: "_fileweave._tcp.",
-                                         name: Host.current().localizedName ?? "FileWeave Mac", port: port)
-                service.setTXTRecord(NetService.data(fromTXTRecord: ["v": Data("1".utf8), "pin": Data(pin.utf8)]))
-                service.delegate = self
-                discoveryLog("Starting Bonjour publication")
-                service.publish()
-                discovery = service; discoveryIdentity = identity
+            child.arguments = ["-B", "-E", MacPaths.runtime.appendingPathComponent("bridge.py").path,
+                               "--state", state.path, "--downloads", downloads.path,
+                               "--port", String(port), "--notify-parent"]
+            let logURL = state.appendingPathComponent("server.log")
+            if !FileManager.default.fileExists(atPath: logURL.path) {
+                FileManager.default.createFile(atPath: logURL.path, contents: nil)
             }
+            let log = try FileHandle(forWritingTo: logURL)
+            try log.seekToEnd()
+            child.standardError = log
+            child.standardInput = Pipe()
+            let pipe = Pipe()
+            child.standardOutput = pipe
+            let reader = pipe.fileHandleForReading
+            reader.readabilityHandler = { [weak self, weak child] handle in
+                let message = handle.availableData
+                if message.isEmpty { handle.readabilityHandler = nil; return }
+                DispatchQueue.main.async {
+                    guard let self, let child, self.process === child else { return }
+                    self.handleEvents(message)
+                }
+            }
+            child.terminationHandler = { [weak self] child in
+                DispatchQueue.main.async {
+                    guard let self, self.process === child else { return }
+                    if Date().timeIntervalSince(self.startedAt) >= 30 { self.restartDelay = 1 }
+                    self.resetServerState()
+                    self.scheduleRestart()
+                }
+            }
+            startedAt = Date()
+            do { try child.run() } catch {
+                reader.readabilityHandler = nil
+                throw error
+            }
+            process = child
+            events = reader
+        } catch {
+            scheduleRestart()
         }
+    }
+
+    private func resetServerState() {
+        events?.readabilityHandler = nil
+        events = nil
+        process = nil
+        publicationTask?.cancel(); publicationTask = nil
+        discovery?.stop(); discovery = nil
+        shownRequests.removeAll()
+        phoneExpiry?.cancel(); phoneExpiry = nil
+        if connectedPhoneID != nil { connectedPhoneID = nil }
+    }
+
+    private func scheduleRestart() {
+        guard !shuttingDown else { return }
+        statusLine = L("FileWeave · 连接恢复中")
+        statusToolTip = nil
+        availability = .recovering
+        discoveryLog("Bridge stopped; automatic restart scheduled")
+        let delay = restartDelay
+        restartDelay = min(delay * 2, 30)
+        restartTask = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(delay)) } catch { return }
+            guard let self else { return }
+            restartTask = nil
+            startServer()
+        }
+    }
+
+    private func handleEvents(_ message: Data) {
+        // The helper writes atomic one-byte events after publishing the corresponding state.
+        if port != 0, message.contains(UInt8(ascii: "r")) { publishBonjour() }
+        if message.contains(UInt8(ascii: "a")) { readPhoneActivity() }
+        if message.contains(UInt8(ascii: "t")) { TransferHistoryStore.shared.reload(announceIncoming: true) }
+        if message.contains(UInt8(ascii: "h")) { readHighlight() }
+        if message.contains(UInt8(ascii: "p")) { readPairingRequests() }
+    }
+
+    private struct PhoneActivity: Decodable {
+        let device: String
+        let seen: TimeInterval
+    }
+
+    private func readPhoneActivity() {
+        let data = try? Data(contentsOf: state.appendingPathComponent("active-peers.json"))
+        let peers = data.flatMap { try? JSONDecoder().decode([PhoneActivity].self, from: $0) } ?? []
+        let now = Date().timeIntervalSince1970
+        let active = peers.filter {
+            $0.seen >= startedAt.timeIntervalSince1970 && (0..<phoneTimeout).contains(now - $0.seen)
+        }
+        let phone = active.first { $0.device == connectedPhoneID } ?? active.max { $0.seen < $1.seen }
+        if connectedPhoneID != phone?.device {
+            connectedPhoneID = phone?.device
+            if availability == .ready { showReadyStatus() }
+        }
+        phoneExpiry?.cancel()
+        guard let phone else { phoneExpiry = nil; return }
+        let remaining = phoneTimeout - (now - phone.seen)
+        phoneExpiry = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(remaining)) } catch { return }
+            self?.readPhoneActivity()
+        }
+    }
+
+    private func publishBonjour() {
+        guard discovery == nil, process?.isRunning == true,
+              let data = try? Data(contentsOf: state.appendingPathComponent("pairing.json")),
+              let info = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let port = info["port"] as? Int32, let pin = info["pin"] as? String else { return }
+        availability = .starting
+        let service = NetService(domain: "local.", type: "_fileweave._tcp.",
+                                 name: Host.current().localizedName ?? "FileWeave Mac", port: port)
+        service.setTXTRecord(NetService.data(fromTXTRecord: ["v": Data("1".utf8), "pin": Data(pin.utf8)]))
+        service.delegate = self
+        discovery = service
+        discoveryLog("Starting Bonjour publication")
+        service.publish()
+    }
+
+    private func readHighlight() {
+        guard let data = try? Data(contentsOf: state.appendingPathComponent("highlight.json")),
+              let event = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let id = event["id"] as? String, id != highlightID,
+              let time = event["time"] as? Double, Date().timeIntervalSince1970 - time < 120 else { return }
+        highlightDevice = event["device"] as? String
+        highlightID = id
+    }
+
+    func acknowledgeHighlight(id: String, device: String) {
+        guard id == highlightID, device == highlightDevice, acknowledgedHighlightID != id else { return }
+        let destination = state.appendingPathComponent("highlight-ack.json")
+        do {
+            let data = try JSONSerialization.data(withJSONObject: [
+                "id": id, "device": device, "time": Date().timeIntervalSince1970
+            ])
+            try data.write(to: destination, options: .atomic)
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: destination.path)
+            acknowledgedHighlightID = id
+        } catch {
+            discoveryLog("Could not acknowledge displayed phone selection")
+        }
+    }
+
+    private func readPairingRequests() {
         guard !showingApproval,
-              let data = try? Data(contentsOf: MacPaths.state.appendingPathComponent("pairing-requests.json")),
+              let data = try? Data(contentsOf: state.appendingPathComponent("pairing-requests.json")),
               let requests = try? JSONSerialization.jsonObject(with: data) as? [[String: String]] else { return }
         shownRequests.formIntersection(Set(requests.compactMap { $0["id"] }))
         guard let request = requests.first(where: { !shownRequests.contains($0["id"] ?? "") }),
@@ -180,12 +324,14 @@ public final class BridgeProcess: NSObject, ObservableObject, NetServiceDelegate
         showingApproval = true
         let approved = dialog.runModal() == .alertFirstButtonReturn
         showingApproval = false
-        let destination = MacPaths.state.appendingPathComponent("pairing-decisions/\(id).json")
+        let destination = state.appendingPathComponent("pairing-decisions/\(id).json")
         do {
             let value = try JSONSerialization.data(withJSONObject: ["approved": approved])
             try value.write(to: destination, options: .atomic)
             try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: destination.path)
         } catch { alert(L("无法保存连接批准"), L("连接会自动重试，请稍候。")) }
+        // A second request can arrive while the first approval dialog is open.
+        readPairingRequests()
     }
 
     // NetServiceDelegate 的方法在协议里是 nonisolated 的；publish() 是从主线程
@@ -193,9 +339,8 @@ public final class BridgeProcess: NSObject, ObservableObject, NetServiceDelegate
     public nonisolated func netServiceDidPublish(_ sender: NetService) {
         MainActor.assumeIsolated {
             guard sender === self.discovery else { return }
-            self.statusLine = L("FileWeave · 自动连接已就绪")
-            self.statusToolTip = L("同一局域网内的手机会自动发现并连接。")
             self.availability = .ready
+            self.showReadyStatus()
             self.discoveryLog("Bonjour published")
         }
     }
@@ -203,17 +348,25 @@ public final class BridgeProcess: NSObject, ObservableObject, NetServiceDelegate
     public nonisolated func netService(_ sender: NetService, didNotPublish errorDict: [String: NSNumber]) {
         MainActor.assumeIsolated {
             guard sender === self.discovery else { return }
-            self.statusLine = L("FileWeave · 等待局域网访问")
-            self.statusToolTip = L("局域网发布失败；请检查局域网访问权限，程序会自动重试。")
+            self.statusLine = L("FileWeave · 局域网发现暂不可用")
+            self.statusToolTip = L("请检查 Mac 的局域网访问权限。两端也可用同一账号通过 Tailscale 连接。")
             self.availability = .discoveryFailed
-            self.discovery?.stop(); self.discovery = nil; self.discoveryIdentity = nil
-            self.nextPublish = Date().addingTimeInterval(30)
+            self.discovery?.stop(); self.discovery = nil
+            self.publicationTask = Task { [weak self] in
+                do { try await Task.sleep(for: .seconds(30)) } catch { return }
+                self?.publishBonjour()
+            }
             self.discoveryLog("Bonjour publish failed: \(errorDict)")
         }
     }
 
+    private func showReadyStatus() {
+        statusLine = connectedPhoneID == nil ? L("FileWeave · 待机，等待手机连接") : L("FileWeave · 手机已连接")
+        statusToolTip = L("打开手机上的 FileWeave。两端可连接同一局域网，也可用同一账号连接 Tailscale。")
+    }
+
     private func discoveryLog(_ message: String) {
-        let path = MacPaths.state.appendingPathComponent("discovery.log")
+        let path = state.appendingPathComponent("discovery.log")
         if !FileManager.default.fileExists(atPath: path.path) {
             FileManager.default.createFile(atPath: path.path, contents: nil, attributes: [.posixPermissions: 0o600])
         }
@@ -225,13 +378,16 @@ public final class BridgeProcess: NSObject, ObservableObject, NetServiceDelegate
     // MARK: 面板/菜单共用入口
 
     public func openShared() { openFolder("shared") }
-    public func openInbox() { openFolder("inbox") }
+    public func openDownloads() {
+        try? FileManager.default.createDirectory(at: downloads, withIntermediateDirectories: true)
+        NSWorkspace.shared.open(downloads)
+    }
     private func openFolder(_ name: String) {
-        let folder = MacPaths.state.appendingPathComponent(name, isDirectory: true)
+        let folder = state.appendingPathComponent(name, isDirectory: true)
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         NSWorkspace.shared.open(folder)
     }
-    public func openLog() { NSWorkspace.shared.open(MacPaths.state.appendingPathComponent("server.log")) }
+    public func openLog() { NSWorkspace.shared.open(state.appendingPathComponent("server.log")) }
 
     private func alert(_ title: String, _ text: String) {
         let dialog = NSAlert(); dialog.messageText = title; dialog.informativeText = text; dialog.addButton(withTitle: L("好")); dialog.runModal()

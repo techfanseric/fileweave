@@ -3,7 +3,7 @@ import Foundation
 /// 用大模型给转录内容生成一句话摘要。
 ///
 /// 默认走用户本地已有的阿里云百炼凭据（OpenAI 兼容端点），
-/// 可以随时关掉 —— 关掉后仍然有本地生成的「预览」可用。
+/// 在用户单独确认摘要时调用。本地预览不走此请求。
 public enum SummaryService {
 
     public struct Config {
@@ -67,6 +67,7 @@ public enum SummaryService {
         guard let key = parseEnv(text, key: "DASHSCOPE_API_KEY") else { return nil }
         let endpoint = parseEnv(text, key: "DASHSCOPE_OPENAI_COMPATIBLE_URL")
             ?? "https://dashscope.aliyuncs.com/compatible-mode/v1"
+        guard let url = URL(string: endpoint), url.scheme == "https", url.host != nil else { return nil }
         return Config(endpoint: endpoint, apiKey: key, model: model)
     }
 
@@ -141,7 +142,10 @@ public enum SummaryService {
             "temperature": 0.3,
         ]
 
-        var req = URLRequest(url: URL(string: config.endpoint + "/chat/completions")!)
+        guard let requestURL = URL(string: config.endpoint + "/chat/completions") else {
+            throw SummaryError.badResponse(L("云端摘要地址无效。"))
+        }
+        var req = URLRequest(url: requestURL)
         req.httpMethod = "POST"
         req.timeoutInterval = timeout
         req.setValue("Bearer \(config.key)", forHTTPHeaderField: "Authorization")

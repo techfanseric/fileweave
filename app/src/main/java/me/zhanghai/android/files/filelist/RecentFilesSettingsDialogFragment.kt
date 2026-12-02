@@ -61,6 +61,10 @@ class RecentFilesSettingsDialogFragment : DialogFragment() {
                 R.id.modeOnly -> RecentFileRules.Mode.ONLY
                 else -> RecentFileRules.Mode.ALL
             }
+            if (mode == RecentFileRules.Mode.ONLY && roots.isEmpty()) {
+                view.rootsInput.error = getString(R.string.fw_recent_scope_folder_required)
+                return@setOnClickListener
+            }
             RecentFilesSettings.write(RecentFileRules(mode, roots.filterNotNull().distinct()))
             parentFragmentManager.setFragmentResult(RESULT_KEY, bundleOf())
             dismiss()

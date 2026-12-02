@@ -8,17 +8,37 @@ import ImageIO
 /// Mirrors the phone's built-in preview families; decoding still depends on macOS codecs.
 enum FilePreviewKind: Equatable {
     case image, media, pdf, text, properties
+    static func isAudio(_ file: PhoneFile) -> Bool {
+        guard !file.directory else { return false }
+        let ext = (file.name as NSString).pathExtension.lowercased()
+        return UTType(filenameExtension: ext)?.conforms(to: .audio) == true
+            || ["aac", "amr", "awb", "flac", "m4a", "m4b", "mp3", "oga", "ogg", "opus", "wav"].contains(ext)
+    }
     static func resolve(_ file: PhoneFile) -> Self {
         guard !file.directory else { return .properties }
         let ext = (file.name as NSString).pathExtension.lowercased()
         if TextFilePreview.isText(name: file.name) { return .text }
         if ext == "pdf" { return .pdf }
+        if isAudio(file) { return .media }
         guard let type = UTType(filenameExtension: ext) else { return .properties }
         if type.conforms(to: .image) { return .image }
         if type.conforms(to: .audio) || type.conforms(to: .movie) { return .media }
         if type.conforms(to: .plainText) { return .text }
         return .properties
     }
+}
+
+struct PreviewAudioLocation: Equatable {
+    let device: String
+    let path: String
+    let selected: Bool
+    var version: Int64 = 0
+}
+
+struct PreviewAudioFile {
+    let id: AudioTranscriptID
+    let location: PreviewAudioLocation
+    let url: URL
 }
 
 struct FilePreviewRequest: Hashable {
@@ -31,8 +51,8 @@ struct FilePreviewRequest: Hashable {
     var revision: UUID? = nil
 }
 
-/// Each visible host owns one bounded, private preview slot. Original inbox files
-/// are never put in this store. Incomplete transfers are removed along with the slot.
+/// Each visible host owns one bounded, private preview slot. Explicit Downloads
+/// are never put in this store. Incomplete previews are removed with the slot.
 final class FilePreviewStore {
     static let byteLimit: Int64 = 256 * 1024 * 1024
     static let lifetime: TimeInterval = 300
@@ -69,6 +89,7 @@ final class FilePreviewModel: ObservableObject {
     @Published private(set) var formattedHTML: String?
     @Published private(set) var fileURL: URL?
     @Published private(set) var player: AVPlayer?
+    @Published private(set) var audio: PreviewAudioFile?
     @Published private(set) var loading = false
     @Published private(set) var message: String?
     @Published private(set) var childCount: Int?
@@ -91,11 +112,12 @@ final class FilePreviewModel: ObservableObject {
         work?.cancel(); work = nil
         expiry?.cancel(); expiry = nil
         player?.pause(); player?.replaceCurrentItem(with: nil); player = nil
+        audio = nil
         image = nil; document = nil; text = nil; formattedHTML = nil; fileURL = nil; childCount = nil; message = nil; loading = false
         store?.clear(); store = nil
     }
 
-    func load(file: PhoneFile?, path: String, source: FileWeaveFolderSource?, selected: Bool, localURL: URL? = nil) async {
+    func load(file: PhoneFile?, path: String, source: FileWeaveFolderSource?, selected: Bool, localURL: URL? = nil, version: Int64 = 0) async {
         clear()
         guard let file else { return }
         let token = generation
@@ -135,6 +157,7 @@ final class FilePreviewModel: ObservableObject {
                 }
                 try Task.checkCancellation()
                 guard generation == token else { slot.clear(); return }
+                var isAudio = FilePreviewKind.isAudio(file)
                 switch FilePreviewKind.resolve(file) {
                 case .image:
                     guard let data = CGImageSourceCreateWithURL(url as CFURL, nil),
@@ -161,14 +184,31 @@ final class FilePreviewModel: ObservableObject {
                     if file.size > bytes.count { message = L("仅预览前 2 MB 文本") }
                 case .media:
                     let asset = AVURLAsset(url: url)
-                    guard try await asset.load(.isPlayable) else { throw SourceError.server(L("此媒体编码无法预览，显示文件属性")) }
+                    let playable = (try? await asset.load(.isPlayable)) ?? false
+                    if !isAudio, playable {
+                        let videoTracks = try? await asset.loadTracks(withMediaType: .video)
+                        let audioTracks = try? await asset.loadTracks(withMediaType: .audio)
+                        isAudio = videoTracks?.isEmpty == true && audioTracks?.isEmpty == false
+                    }
                     try Task.checkCancellation()
                     guard generation == token else { slot.clear(); return }
-                    player = AVPlayer(playerItem: AVPlayerItem(asset: asset))
+                    if playable {
+                        player = AVPlayer(playerItem: AVPlayerItem(asset: asset))
+                    } else if isAudio {
+                        message = L("此编码无法播放，仍可本地转录。")
+                    } else { throw SourceError.server(L("此媒体编码无法预览，显示文件属性")) }
                 case .properties: break
                 }
                 fileURL = url
                 loading = false
+                if isAudio, let source, file.size > 0 {
+                    let id = try await AudioTranscriptID.identify(url, device: source.storageIdentity)
+                    try Task.checkCancellation()
+                    guard generation == token else { slot.clear(); return }
+                    let location = PreviewAudioLocation(device: source.storageIdentity, path: path,
+                                                        selected: selected, version: version)
+                    audio = PreviewAudioFile(id: id, location: location, url: url)
+                }
                 let delay = lifetime
                 expiry = Task { [weak self] in
                     do { try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000)) } catch { return }
@@ -214,7 +254,7 @@ final class FilePreviewModel: ObservableObject {
 
 }
 
-enum PreviewEmptyContext { case selection, inbox, screenshots }
+enum PreviewEmptyContext { case selection, screenshots }
 
 struct FilePreviewPane: View {
     @ObservedObject var model: FilePreviewModel
@@ -222,28 +262,19 @@ struct FilePreviewPane: View {
     let path: String
     var emptyContext: PreviewEmptyContext = .selection
     var reload: () -> Void = {}
+    var showsHeader = true
+    var audioLocation: PreviewAudioLocation?
+    @EnvironmentObject private var app: AppState
     @State private var showsSource = false
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            Text(L("预览")).font(.headline).padding(12)
-            Divider()
+            if showsHeader {
+                Text(L("预览")).font(.headline).padding(12)
+                Divider()
+            }
             if files.isEmpty {
-                if emptyContext == .inbox {
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 16) {
-                            Label(L("Mac 收件箱"), systemImage: "tray.and.arrow.down").font(.headline)
-                            Text(L("这里保存已到达这台 Mac 的文件副本。"))
-                            Text(L("包括手机主动发送、在 Mac 点击下载，以及已启用的截图与录屏自动同步。"))
-                            Text(L("仅浏览或临时预览手机文件，不会存入收件箱。"))
-                            Text(L("副本与手机原件相互独立，不是双向同步；删除手机原件不会自动删除这里的副本。"))
-                            Text(L("选择项目查看预览；再次点击已选项目可取消选择。"))
-                                .font(.caption).foregroundStyle(.secondary)
-                        }.font(.callout).fixedSize(horizontal: false, vertical: true).padding(12)
-                    }
-                } else {
-                    ContentUnavailableView { Label(emptyContext == .screenshots ? L("选择手机截图") : L("选择文件或文件夹"), systemImage: "doc.text.magnifyingglass") }
-                    description: { Text(emptyContext == .screenshots ? L("新截图自动更新。选中后可预览、复制图片，或将手机原图移到回收站。") : L("选中后在这里预览内容或查看属性")) }
-                }
+                ContentUnavailableView { Label(emptyContext == .screenshots ? L("选择手机截图") : L("选择文件或文件夹"), systemImage: "doc.text.magnifyingglass") }
+                description: { Text(emptyContext == .screenshots ? L("新截图自动更新。选中后可预览、复制图片，或将手机原图移到回收站。") : L("选中后在这里预览内容或查看属性")) }
             } else {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 12) {
@@ -251,6 +282,9 @@ struct FilePreviewPane: View {
                             content
                             Label(file.name, systemImage: file.directory ? "folder.fill" : "doc")
                                 .font(.headline).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                            if let audio = model.audio, audio.location == audioLocation {
+                                AudioTranscriptPreview(audio: audio, queue: app.audioQueue).id(audio.id)
+                            }
                             Divider()
                             property(L("类型"), file.directory ? L("文件夹") : (UTType(filenameExtension: (file.name as NSString).pathExtension)?.localizedDescription ?? L("文件")))
                             if !file.directory { property(L("大小"), FileWeaveFormat.bytes(file.size)) }
@@ -310,6 +344,62 @@ struct FilePreviewPane: View {
         VStack(alignment: .leading, spacing: 4) {
             Text(title).font(.caption).foregroundStyle(.secondary)
             Text(verbatim: value).font(.callout).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+        }
+    }
+}
+
+private struct AudioTranscriptPreview: View {
+    let audio: PreviewAudioFile
+    @ObservedObject var queue: AudioTranscriptionQueue
+    @EnvironmentObject private var app: AppState
+    @State private var document: TranscriptDocument?
+    @State private var expanded = false
+    @State private var errorMessage: String?
+
+    var body: some View {
+        let record = app.audioTranscript(for: audio.id)
+        VStack(alignment: .leading, spacing: 6) {
+            if let record {
+                Text(L("转录文本")).font(.subheadline.weight(.semibold))
+                if let document, document.txtURL.path == record.txtPath {
+                    ForEach(Array(document.segments.prefix(expanded ? document.segments.count : 3))) { segment in
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(verbatim: [segment.start, segment.speaker.map { L("说话人 {0}", $0) }].compactMap { $0 }.joined(separator: " · "))
+                                .font(.caption).foregroundStyle(.secondary)
+                            Text(verbatim: segment.text).textSelection(.enabled)
+                        }
+                    }
+                    if document.segments.count > 3 {
+                        Button(expanded ? L("收起转录") : L("展开全文")) { expanded.toggle() }.buttonStyle(.link)
+                    }
+                } else if let errorMessage {
+                    Text(errorMessage).font(.caption).foregroundStyle(.secondary)
+                } else { ProgressView().controlSize(.small) }
+            } else if queue.pending.contains(audio.id) {
+                HStack { ProgressView().controlSize(.small); Text(queue.active == audio.id ? L("正在本地转录…") : L("本地转录排队中")) }
+            } else if let reason = app.asrUnavailableReason {
+                Text(reason).font(.caption).foregroundStyle(.secondary)
+            } else {
+                Button {
+                    errorMessage = nil
+                    Task {
+                        do { try await app.transcribePreview(audio) }
+                        catch { if !(error is CancellationError) { errorMessage = error.localizedDescription } }
+                    }
+                } label: { Label(errorMessage == nil ? L("在 Mac 上转录") : L("重试本地转录"), systemImage: "waveform") }
+                if let errorMessage { Text(errorMessage).font(.caption).foregroundStyle(.secondary) }
+            }
+        }
+        .task(id: record?.txtPath) {
+            document = nil
+            guard let record else { return }
+            let url = URL(fileURLWithPath: record.txtPath)
+            let result = await Task.detached(priority: .utility) {
+                TranscriptDocument.parse(remotePath: audio.location.path, title: audio.url.lastPathComponent, txtURL: url)
+            }.value
+            guard !Task.isCancelled else { return }
+            document = result
+            errorMessage = result == nil ? L("无法读取此录音的转录文本。") : nil
         }
     }
 }

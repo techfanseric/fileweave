@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="fw_connect_remote_storage">连接远程存储…</string>
+    <string name="fw_share_this_phone_ftp">通过 FTP 共享此手机</string>
+    <string name="fw_share_this_phone_webdav">通过 WebDAV 共享此手机</string>
+    <string name="fw_phone_server_password_required">开始共享前，请在服务器设置中设置密码。</string>
+    <string name="fw_phone_server_settings">服务器设置</string>
+    <string name="fw_phone_server_anonymous">匿名访问</string>
+    <string name="fw_phone_server_login">以 %1$s 登录</string>
+    <string name="fw_phone_server_read_write">可读取和写入</string>
+    <string name="fw_phone_server_read_only">只读</string>
+    <string name="fw_phone_server_start_details">共享文件夹\n%1$s\n\n%2$s · %3$s\n\n请在可信的局域网使用此服务。传输未加密。</string>
+    <string name="fw_phone_server_start">开始共享</string>
+</resources>

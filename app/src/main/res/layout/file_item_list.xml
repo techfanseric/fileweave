@@ -23,7 +23,7 @@
         android:layout_width="@dimen/touch_target_size"
         android:layout_height="@dimen/touch_target_size"
         android:layout_marginStart="@dimen/screen_edge_margin_minus_4dp"
-        android:layout_marginEnd="@dimen/content_start_from_screen_edge_margin_minus_44dp"
+        android:layout_marginEnd="8dp"
         android:clipToPadding="false"
         android:duplicateParentState="true"
         android:padding="@dimen/touch_target_large_icon_padding">
@@ -38,8 +38,8 @@
 
         <me.zhanghai.android.files.ui.DisabledAlphaImageView
             android:id="@+id/thumbnailImage"
-            android:layout_width="@dimen/large_icon_size"
-            android:layout_height="@dimen/large_icon_size"
+            android:layout_width="@dimen/file_list_thumbnail_size"
+            android:layout_height="@dimen/file_list_thumbnail_size"
             android:duplicateParentState="true"
             android:scaleType="centerCrop" />
 
@@ -83,6 +83,8 @@
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:duplicateParentState="true"
+            android:fontFamily="sans-serif-medium"
+            android:includeFontPadding="false"
             android:marqueeRepeatLimit="marquee_forever"
             android:singleLine="true"
             android:textAppearance="?textAppearanceListItem" />
@@ -91,8 +93,10 @@
             android:id="@+id/descriptionText"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
+            android:layout_marginTop="2dp"
             android:duplicateParentState="true"
             android:ellipsize="end"
+            android:includeFontPadding="false"
             android:maxLines="1"
             android:textAppearance="?textAppearanceListItemSecondary"
             android:textColor="?android:textColorSecondary" />
@@ -100,11 +104,14 @@
             android:id="@+id/locationText"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
+            android:layout_marginTop="2dp"
             android:duplicateParentState="true"
             android:ellipsize="start"
+            android:includeFontPadding="false"
             android:singleLine="true"
             android:textAppearance="?textAppearanceListItemSecondary"
-            android:textColor="?android:textColorSecondary" />
+            android:textColor="?android:textColorSecondary"
+            android:alpha="0.76" />
     </LinearLayout>
 
     <!--

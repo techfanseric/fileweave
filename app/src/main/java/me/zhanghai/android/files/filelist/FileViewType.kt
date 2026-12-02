@@ -9,5 +9,8 @@ enum class FileViewType {
     LIST,
     GRID,
     COMPACT,
-    PREVIEW
+    PREVIEW,
+    // Append new values so persisted ordinals from earlier releases keep their meaning.
+    EXTRA_COMPACT,
+    DENSE
 }

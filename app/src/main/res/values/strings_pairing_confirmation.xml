@@ -1,0 +1,9 @@
+<resources>
+    <string name="fw_pair_compare">Check that this code exactly matches the one on your Mac.</string>
+    <string name="fw_pair_confirm">The codes match</string>
+    <string name="fw_pair_waiting_approval">Waiting for approval on the Mac…</string>
+    <string name="fw_pair_choose">Pair with this Mac</string>
+    <string name="fw_pair_expired">The pairing request expired. Select the Mac to try again.</string>
+    <string name="fw_pair_declined">The pairing request was declined on the Mac.</string>
+    <string name="fw_pair_failed">Could not start pairing. Check the Mac connection and try again.</string>
+</resources>

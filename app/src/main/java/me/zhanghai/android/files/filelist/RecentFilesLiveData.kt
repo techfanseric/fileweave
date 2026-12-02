@@ -165,6 +165,7 @@ class RecentFilesLiveData internal constructor(
                                 LinuxFileSystemProvider.loadLocalRegularFileItem(Paths.get(path), collator)
                                     ?.takeIf { item ->
                                         val attributes = item.attributes
+                                        if (attributes.size() == 0L) return@takeIf false
                                         val created = if ((attributes as? KnownCreationTime)?.hasCreationTime == true)
                                             attributes.creationTime().toMillis() else null
                                         (showHidden || !item.isHidden) && search.matches(

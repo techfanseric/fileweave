@@ -5,11 +5,15 @@ struct LibraryEntry: Codable, Equatable {
     var size: Int64
     var modifiedAt: Date
     var downloadedPath: String?
+    var downloadedDevice: String?
 }
 
 /// 一条已完成的转录结果，用于跨次启动保留「已转录」状态
 public struct TranscriptRecord: Codable, Equatable {
     var phoneSynced: Bool?
+    var audioID: AudioTranscriptID?
+    var recordingSize: Int64?
+    var recordingModifiedMillis: Int64?
     var txtPath: String
     var sentenceCount: Int
     var speakerCount: Int
@@ -39,6 +43,13 @@ public struct TranscriptRecord: Codable, Equatable {
         self.preview = preview
         self.summary = summary
         self.summarizing = summarizing
+    }
+
+    func matches(_ recording: Recording, device: String?) -> Bool {
+        if let owner = audioID?.device, let device, owner != device { return false }
+        if let recordingSize, recordingSize != recording.size { return false }
+        if let recordingModifiedMillis, recordingModifiedMillis != recording.modifiedMillis { return false }
+        return true
     }
 
     /// 行面上展示的第二行内容：优先 AI 摘要，其次本地预览
@@ -246,7 +257,10 @@ struct Library: Codable {
             next[rec.remotePath] = LibraryEntry(
                 size: rec.size,
                 modifiedAt: rec.modifiedAt,
-                downloadedPath: known[rec.remotePath]?.downloadedPath
+                downloadedPath: known[rec.remotePath]?.downloadedPath,
+                downloadedDevice: known[rec.remotePath].flatMap {
+                    $0.size == rec.size && $0.modifiedAt == rec.modifiedAt ? $0.downloadedDevice : nil
+                }
             )
         }
         entries = next
@@ -269,8 +283,9 @@ struct Library: Codable {
         return diff
     }
 
-    mutating func markDownloaded(_ remotePath: String, localPath: String) {
+    mutating func markDownloaded(_ remotePath: String, localPath: String, device: String? = nil) {
         entries[remotePath]?.downloadedPath = localPath
+        entries[remotePath]?.downloadedDevice = device
 
         save()
     }
@@ -301,6 +316,14 @@ struct Library: Codable {
 
     public func transcript(for remotePath: String) -> TranscriptRecord? {
         transcripts[remotePath]
+    }
+
+    func audioTranscript(for id: AudioTranscriptID) -> TranscriptRecord? {
+        if let direct = transcripts[id.libraryKey], direct.audioID == id,
+           FileManager.default.fileExists(atPath: direct.txtPath) { return direct }
+        return transcripts.values.filter {
+            $0.audioID == id && FileManager.default.fileExists(atPath: $0.txtPath)
+        }.max { $0.createdAt < $1.createdAt }
     }
 
     mutating func removeTranscript(_ remotePath: String) {

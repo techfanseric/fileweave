@@ -1,3 +1,4 @@
+import AVFAudio
 import XCTest
 @testable import FileWeaveMacKit
 
@@ -85,5 +86,30 @@ final class TranscriptSyncTests: XCTestCase {
         XCTAssertGreaterThan(result.audioDuration, 0)
         XCTAssertNotNil(result.jsonURL)
         XCTAssertFalse(try String(contentsOf: result.txtURL, encoding: .utf8).isEmpty)
+    }
+
+    func testSilentAudioProducesNoTranscript() async throws {
+        guard ASR.isInstalled else { throw XCTSkip("Local transcription models are not installed") }
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let wav = directory.appendingPathComponent("silence.wav")
+        let text = directory.appendingPathComponent("result.txt")
+        let format = try XCTUnwrap(AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16_000, channels: 1, interleaved: false))
+        do {
+            let file = try AVAudioFile(forWriting: wav, settings: format.settings, commonFormat: .pcmFormatInt16, interleaved: false)
+            let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 64_000))
+            buffer.frameLength = buffer.frameCapacity
+            try XCTUnwrap(buffer.int16ChannelData).pointee.update(repeating: 0, count: Int(buffer.frameLength))
+            try file.write(from: buffer)
+        }
+
+        do {
+            _ = try await ASR.transcribe(wav: wav, txtOut: text)
+            XCTFail("Digital silence must not produce dialogue")
+        } catch ASR.ASRError.noSpeech {
+            XCTAssertFalse(FileManager.default.fileExists(atPath: text.path))
+            XCTAssertFalse(FileManager.default.fileExists(atPath: directory.appendingPathComponent("result.json").path))
+        }
     }
 }

@@ -26,6 +26,7 @@ import android.view.accessibility.AccessibilityNodeInfo
 import androidx.appcompat.widget.Toolbar
 import java8.nio.file.Paths
 import me.zhanghai.android.files.R
+import me.zhanghai.android.files.bridge.BackgroundConnections
 import me.zhanghai.android.files.filelist.RecentFileRules
 import me.zhanghai.android.files.filelist.RecentFilesSettings
 import me.zhanghai.android.files.lanshare.LanShareActivity
@@ -125,7 +126,7 @@ class RecentLanInstrumentation : Instrumentation() {
             await("default global share") { LanShareService.state.value?.let { it.global && it.url != null } == true }
             val globalState = state()
             val globalUrl = checkNotNull(globalState.url)
-            check(globalState.clipboardText == null && globalState.accessCode != null && globalState.directAccessUrl != null)
+            check(globalState.clipboardText == null && globalState.accessCode != null)
             check(globalState.accessCodeExpiresAt == Long.MAX_VALUE)
             // The real root response stays in memory: never print or capture phone directory names.
             val globalIndex = request(globalUrl)
@@ -139,7 +140,7 @@ class RecentLanInstrumentation : Instrumentation() {
             for (path in listOf("%2e%2e/data/", "Download%2f../", "%2fdata/")) {
                 check(request(globalUrl + path).code in setOf(400, 403, 404)) { "Global path escaped its root" }
             }
-            check(request(checkNotNull(globalState.directAccessUrl)).code == 303)
+            check(request(globalUrl.trimEnd('/')).code == 200)
             shell("input keyevent 223")
             try {
                 await("screen off") { !targetContext.getSystemService(PowerManager::class.java).isInteractive }
@@ -150,6 +151,7 @@ class RecentLanInstrumentation : Instrumentation() {
             onMain { check(hub.findViewById<View>(R.id.stop).performClick()) }
             await("global explicit stop") { LanShareService.state.value?.url == null }
             checkUnavailable(globalUrl)
+            check(BackgroundConnections.active) { "Stopping the browser share paused all connectivity" }
             val application = targetContext.applicationContext as Application
             var recreated: LanShareActivity? = null
             val taskId = hub.taskId
@@ -191,6 +193,16 @@ class RecentLanInstrumentation : Instrumentation() {
             check(!state().global)
             val first = openHub()
             check(state().url == oldUrl && !state().global) { "Opening the hub widened an existing selected-file share" }
+            check(request(oldUrl).text.contains("Selected"))
+            onMain {
+                androidx.core.content.ContextCompat.startForegroundService(first,
+                    Intent(first, LanShareService::class.java).setAction(LanShareService.ACTION_START)
+                        .putParcelableArrayListExtra(LanShareService.EXTRA_URIS,
+                            arrayListOf(Uri.parse("content://invalid.fileweave.qa/fixture"))))
+            }
+            await("replacement error preserves current share") {
+                LanShareService.state.value?.let { it.url == oldUrl && !it.starting && it.error != null } == true
+            }
             check(request(oldUrl).text.contains("Selected"))
             check(request(oldUrl + "Selected/").text.contains("photo.png?preview=1"))
             val path = oldUrl + "Selected/sample.txt"
@@ -252,7 +264,7 @@ class RecentLanInstrumentation : Instrumentation() {
             }
             val standalone = state()
             val standaloneUrl = checkNotNull(standalone.url)
-            check(URI(standaloneUrl).path.trim('/').matches(Regex("[A-Za-z0-9_-]{22}")))
+            check(URI(standaloneUrl).path.trim('/').matches(Regex("[0-9]{6}")))
             val landing = request(standaloneUrl)
             check(landing.text.contains("Generated standalone clipboard &lt;only text&gt;"))
             check(!landing.text.contains("Empty folder"))
@@ -264,26 +276,27 @@ class RecentLanInstrumentation : Instrumentation() {
             val denied = request(address, method = "POST", headers = "Content-Type: application/x-www-form-urlencoded\r\n", body = "code=invalid")
             check(denied.code == 403 && !denied.headers.contains("Location:"))
             val accepted = request(address, method = "POST", headers = "Content-Type: application/x-www-form-urlencoded\r\n", body = "code=$code")
-            check(accepted.code == 303 && accepted.headers.contains("Location: ${URI(standaloneUrl).path}"))
-            val directUrl = checkNotNull(standalone.directAccessUrl)
-            check(directUrl == "$address?code=$code")
+            check(accepted.code == 303 && accepted.headers.contains("Location: /"))
+            val directUrl = standaloneUrl.trimEnd('/')
+            check(directUrl == "$address$code")
             val directHead = request(directUrl, method = "HEAD")
             check(directHead.code == 200 && directHead.body.isEmpty() && !directHead.headers.contains("Location:"))
             val directAccepted = request(directUrl)
-            check(directAccepted.code == 303 && directAccepted.headers.contains("Location: ${URI(standaloneUrl).path}"))
+            check(directAccepted.code == 200 && directAccepted.text.contains("Generated standalone clipboard"))
             onMain {
                 val copy = second.findViewById<View>(R.id.copy_link)
                 check(copy.isShown && copy.isEnabled && copy.performClick())
                 check(targetContext.getSystemService(ClipboardManager::class.java).primaryClip
-                    ?.getItemAt(0)?.text?.toString() == directUrl) { "Copy link did not use the current direct access URL" }
+                    ?.getItemAt(0)?.text?.toString() == standaloneUrl) { "Copy link did not use the same URL as the QR code" }
             }
+            repeat(6) { check(request(standaloneUrl).code == 200) }
             check(state().clipboardText == standaloneText) { "Copying the link changed the shared text snapshot" }
             await("visible QR bitmap") { second.findViewById<ImageView>(R.id.qr_code).drawable is BitmapDrawable }
             val bitmap = onMain { (second.findViewById<ImageView>(R.id.qr_code).drawable as BitmapDrawable).bitmap }
             val pixels = IntArray(bitmap.width * bitmap.height)
             bitmap.getPixels(pixels, 0, bitmap.width, 0, 0, bitmap.width, bitmap.height)
             val scanned = QRCodeReader().decode(BinaryBitmap(HybridBinarizer(RGBLuminanceSource(bitmap.width, bitmap.height, pixels)))).text
-            check(scanned == standaloneUrl) { "Displayed QR did not contain the current full capability URL" }
+            check(scanned == standaloneUrl) { "Displayed QR did not contain the six-digit share URL" }
             onMain {
                 check(second.findViewById<View>(R.id.copy_link).isEnabled)
                 check(second.findViewById<View>(R.id.send_link).isEnabled)

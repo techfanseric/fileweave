@@ -26,7 +26,7 @@ public enum LinkState: Equatable {
     public var hint: String? {
         switch self {
         case .noDevice:
-            return L("手机和这台 Mac 连同一网络，在手机 FileWeave 里与 Mac 配对，并打开共享文件夹")
+            return L("让两端连上同一局域网，或用同一账号连上 Tailscale。然后在手机 FileWeave 里与 Mac 配对并开启文件夹共享。")
         case .reconnecting:
             // 之前这一档返回 nil，于是那八九秒里界面只有一行标题，
             // 既没说在等什么、也没说等不到该怎么办。
@@ -103,7 +103,7 @@ public final class AppState: ObservableObject {
     @Published private(set) var storageDeviceID: String?
     @Published private(set) var storageIsCurrent = false
     @Published private(set) var storageMessage = L("连接手机后读取容量")
-    private var storageHistory = PhoneStorageHistory()
+    private lazy var storageHistory = PhoneStorageHistory()
 
     /// 手机回收站里的录音。每轮扫描现读现用，本机不留副本，
     /// 所以在手机上还原 / 清空之后这里一定跟着变，不会出现假状态。
@@ -112,6 +112,7 @@ public final class AppState: ObservableObject {
     @Published public private(set) var lastScanAt: Date?
     @Published public private(set) var scanning = false
     @Published public private(set) var errorText: String?
+    @Published public private(set) var recordingConnectionError: String?
     @Published public private(set) var infoText: String?
 
     /// 面板每次打开时 +1，列表据此回到顶部。
@@ -127,6 +128,7 @@ public final class AppState: ObservableObject {
 
     /// remotePath → 正在从手机回收站还原
     @Published private(set) var restoring: Set<String> = []
+    @Published var pendingTrashConfirmation: [Recording] = []
 
     /// remotePath → 正在转录
     @Published private(set) var transcribing: Set<String> = []
@@ -139,6 +141,7 @@ public final class AppState: ObservableObject {
         fileTransferTitle = title; cancelFileTransferAction = cancel
     }
     public func cancelFileTransfer() { cancelFileTransferAction?() }
+    func updateFileTransfer(_ title: String) { fileTransferTitle = title }
     func finishFileTransfer(_ message: String?, failed: Bool) {
         fileTransferTitle = nil; cancelFileTransferAction = nil
         note(message, isError: failed)
@@ -155,6 +158,14 @@ public final class AppState: ObservableObject {
 
     /// remotePath → 当前阶段，用于底栏显示「正在做什么」
     @Published private(set) var phases: [String: TranscriptionPhase] = [:]
+    @Published private(set) var transcriptionFailures: Set<String> = []
+    struct CloudSummaryRequest {
+        let recording: Recording
+        let config: SummaryService.Config
+        let destination: String
+    }
+    @Published var pendingCloudSummary: CloudSummaryRequest?
+    @Published private(set) var cloudSummariesInProgress: Set<String> = []
 
     /// 已完成的转录结果
     @Published private(set) var transcripts: [String: TranscriptRecord] = [:]
@@ -179,7 +190,7 @@ public final class AppState: ObservableObject {
         static let interval = "pollInterval"
         static let lastDir = "lastPickedDir"
         static let transcriptDir = "transcriptFolder"
-        static let aiSummary = "aiSummaryEnabled"
+        static let automaticTranscription = "automaticLocalTranscription"
     }
 
     /// 上一次选择的目录，只用来给选择框当起始位置。
@@ -191,7 +202,18 @@ public final class AppState: ObservableObject {
     // MARK: 内部
 
     private var library = Library()
+    let audioQueue = AudioTranscriptionQueue()
+    @Published private var transcriptionBatchQueue: [(recording: Recording, automatic: Bool)] = []
+    private var processingTranscriptionBatch = false
     private var pollTask: Task<Void, Never>?
+    private let waitsForPhone: Bool
+    @Published public private(set) var connectedPhoneID: String?
+    public var isWaitingForPhone: Bool { waitsForPhone && !usesPreviewData && connectedPhoneID == nil }
+    public let finderMount = FinderMount()
+    private var phoneSession = 0
+    private var refreshPending = false
+    private var scanTask: Task<SourceSnapshot, Error>?
+    private var localWorkspaceLoaded = false
 
     /// 上次尝试 Bonjour 重连的时间，配合退避序列限速。
     private var lastReconnectAt: Date?
@@ -238,8 +260,11 @@ public final class AppState: ObservableObject {
     /// 免得每一轮都重新广播探测，「这一轮是谁扫的」始终确定。
     private var usesPreviewData = false
     private var languageObserver: NSObjectProtocol?
-    private var source: RecordingSource?
+    private var source: FileWeaveFolderSource?
+    public var fileOperationsSource: FileWeaveFolderSource? { source }
     @Published public private(set) var recordingsSharingEnabled = true
+    @Published public private(set) var phoneFilesSharing: Bool?
+    @Published public private(set) var phoneRecordingsSharing: Bool?
 
     public var newCount: Int { library.newlySeen(in: recordings).count }
 
@@ -273,14 +298,16 @@ public func notifyPanelOpened() { panelOpenToken &+= 1 }
 
     // MARK: 生命周期
 
-    public convenience init() { self.init(previewOnly: false) }
+    public convenience init(waitForPhone: Bool = false) {
+        self.init(previewOnly: false, waitForPhone: waitForPhone)
+    }
 
-    init(previewOnly: Bool) {
+    init(previewOnly: Bool, waitForPhone: Bool = false) {
+        waitsForPhone = waitForPhone
         let saved = UserDefaults.standard.double(forKey: Keys.interval)
         pollInterval = saved > 0 ? saved : 30
 
-        let savedAI = UserDefaults.standard.object(forKey: Keys.aiSummary) as? Bool
-        aiSummaryEnabled = savedAI ?? true
+        automaticLocalTranscription = UserDefaults.standard.object(forKey: Keys.automaticTranscription) as? Bool ?? true
 
         languageObserver = NotificationCenter.default.addObserver(forName: .fileWeaveLanguageChanged, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
@@ -301,6 +328,14 @@ public func notifyPanelOpened() { panelOpenToken &+= 1 }
         usesPreviewData = previewOnly || DebugPreview.isEnabled
         if usesPreviewData { configurePreview(); return }
         #endif
+
+        if waitForPhone { link = .noDevice }
+        else { showLocalWorkspace(); start() }
+    }
+
+    public func showLocalWorkspace() {
+        guard !usesPreviewData, !localWorkspaceLoaded else { return }
+        localWorkspaceLoaded = true
 
         // 荣耀录音监视器时代的库 / 转录 / ASR 环境整体搬到 FileWeave 目录。
         // 必须赶在 Library.load() 之前。
@@ -337,19 +372,33 @@ public func notifyPanelOpened() { panelOpenToken &+= 1 }
             lastTranscriptURL = URL(fileURLWithPath: newest.txtPath)
         }
 
-        // 不在启动时创建任何本地目录。
-        // 下载目录只在用户点下载、当场选好之后，才由下载实现创建。
-        // 菜单栏应用本身只读手机，不往本机写任何录音数据。
+    }
 
-        // 菜单栏常驻，轮询不依赖菜单是否被打开。
-        // 配对记录的首次读取是几百毫秒级的文件活，放后台，别占启动主线程。
-        Task.detached(priority: .utility) { _ = PairedDeviceStore.shared.devices() }
-        start()
+    public func updatePhoneConnection(_ deviceID: String?) {
+        guard waitsForPhone, !usesPreviewData, connectedPhoneID != deviceID else { return }
+        connectedPhoneID = deviceID
+        finderMount.update(phoneID: deviceID)
+        phoneSession &+= 1
+        scanTask?.cancel()
+        source = nil
+        recordings = []; trashRecordings = []; selection = []; lastScanAt = nil
+        phoneFilesSharing = nil; phoneRecordingsSharing = nil
+        storageIsCurrent = false
+        linkDiagnosis = nil
+        recordingConnectionError = nil
+        resetReconnectBackoff()
+        if deviceID == nil {
+            refreshPending = false
+            stop()
+            link = .noDevice
+        } else {
+            start()
+        }
     }
 
     public func start() {
-        if usesPreviewData { return }
-        installEnvironmentWatchers()
+        guard !usesPreviewData, !isWaitingForPhone else { return }
+        if !waitsForPhone { installEnvironmentWatchers() }
         pollTask?.cancel()
         pollTask = Task { [weak self] in
             guard let self else { return }
@@ -363,7 +412,7 @@ public func notifyPanelOpened() { panelOpenToken &+= 1 }
 
     /// 面板开着的时候人在盯着屏幕，这时的轮询必须明显更密。
     /// 面板关闭后退回用户设定的间隔，别白烧电和 Bonjour 发现。
-    public var isPanelVisible = false {
+    @Published public var isPanelVisible = false {
         didSet {
             guard isPanelVisible != oldValue else { return }
             if isPanelVisible {
@@ -390,6 +439,8 @@ public func notifyPanelOpened() { panelOpenToken &+= 1 }
     public func stop() {
         pollTask?.cancel()
         pollTask = nil
+        scanTask?.cancel()
+        finderMount.shutdown()
     }
 
     // MARK: 环境预判
@@ -458,18 +509,27 @@ public func notifyPanelOpened() { panelOpenToken &+= 1 }
     /// 覆盖的失效面：手机换了 IP / 端口、共享文件夹重开、Mac 换了网段，
     /// 全部靠重新广播发现解决，**全程不需要碰手机**。
     public func sendClipboardToPhone(_ text: String) async {
-        guard text.utf8.count <= 256 * 1024 - 1024 else { return }
+        guard !isWaitingForPhone, !Task.isCancelled, text.utf8.count <= 256 * 1024 - 1024 else { return }
         do {
-            let current: RecordingSource
-            if let source { current = source } else { current = try await resolveSource() }
-            if let phone = current as? FileWeaveFolderSource { try await phone.sendClipboard(text) }
+            let phone: FileWeaveFolderSource
+            if let source { phone = source } else { phone = try await resolveSource() }
+            try Task.checkCancellation()
+            try await phone.sendClipboard(text)
         } catch { /* Background clipboard failure is retried by the existing phone pull path. */ }
     }
 
-    private func resolveSource() async throws -> RecordingSource {
-        // 探测已有通道是否还活着，避免每轮都重新发现一遍。
-        if let current = source, await sourceStillWorks(current) {
-            return current
+    private func checkPhoneSession(_ session: Int) throws {
+        guard session == phoneSession, !isWaitingForPhone else { throw CancellationError() }
+        try Task.checkCancellation()
+    }
+
+    private func resolveSource() async throws -> FileWeaveFolderSource {
+        let session = phoneSession
+        try checkPhoneSession(session)
+        if let current = source {
+            let available = await sourceStillWorks(current)
+            try checkPhoneSession(session)
+            if available { return current }
         }
 
         // 退避期内不重复广播探测；没连上就如实抛出去，让界面显示未连接。
@@ -484,9 +544,11 @@ public func notifyPanelOpened() { panelOpenToken &+= 1 }
 
         // 丢到后台线程：发现 + 逐台 TLS 探测都是秒级网络活，
         // 放主线程上会把菜单栏面板卡住不动。
+        let deviceID = connectedPhoneID
         let outcome = await Task.detached(priority: .utility) {
-            FileWeaveFolderSource.discoverPairedWithDiagnosis()
+            FileWeaveFolderSource.discoverPairedWithDiagnosis(deviceHash: deviceID)
         }.value
+        try checkPhoneSession(session)
 
         if let made = outcome.source {
             // 连着呢，过去的失败一笔勾销 —— 重开共享文件夹、换网段都算新的开始
@@ -553,6 +615,7 @@ public func notifyPanelOpened() { panelOpenToken &+= 1 }
     /// 与轮询走的 `refresh()` 分开：这一脚要先清退避，
     /// 否则刚失败过一次时点了刷新，还得干等冷却走完才有动作。
     public func userRefresh() async {
+        guard !isWaitingForPhone else { return }
         resetReconnectBackoff()
         await refresh()
     }
@@ -560,18 +623,25 @@ public func notifyPanelOpened() { panelOpenToken &+= 1 }
     private var syncingTranscripts = false
     private var nextTranscriptSync = Date.distantPast
 
-    private func syncTranscripts(using channel: RecordingSource, recordings: [Recording]) async {
+    private func syncTranscripts(using channel: RecordingSource, recordings: [Recording], session: Int) async {
         guard !syncingTranscripts, Date() >= nextTranscriptSync else { return }
         syncingTranscripts = true
         defer { syncingTranscripts = false }
         // Small batches; failed writes remain pending across restarts, without re-running ASR.
-        for rec in recordings.filter({ library.transcript(for: $0.id).map { $0.phoneSynced != true } ?? false }).prefix(4) {
+        let pending = recordings.lazy.filter { rec in
+            guard let record = self.library.transcript(for: rec.id) else { return false }
+            return record.phoneSynced != true && record.matches(rec, device: channel.storageIdentity)
+        }
+        for rec in pending.prefix(4) {
+            guard (try? checkPhoneSession(session)) != nil else { return }
             guard let record = library.transcript(for: rec.id) else { continue }
             do {
                 try await Task.detached(priority: .utility) {
                     let text = try String(contentsOfFile: record.txtPath, encoding: .utf8)
-                    try channel.uploadTranscript(path: rec.remotePath, text: text)
+                    try channel.uploadTranscript(path: rec.remotePath, text: text, audioSHA256: record.audioID?.digest)
                 }.value
+                try checkPhoneSession(session)
+                guard library.transcript(for: rec.id)?.txtPath == record.txtPath else { continue }
                 library.updateTranscript(rec.id) { $0.phoneSynced = true }
             } catch {
                 nextTranscriptSync = Date().addingTimeInterval(30)
@@ -581,29 +651,47 @@ public func notifyPanelOpened() { panelOpenToken &+= 1 }
     }
 
     public func refresh() async {
-        if usesPreviewData { return }
-        guard !scanning else { return }
+        guard !usesPreviewData, !isWaitingForPhone, !Task.isCancelled else { return }
+        if scanning { refreshPending = true; return }
+        let session = phoneSession
         scanning = true
-        defer { scanning = false }
+        defer {
+            scanning = false
+            if refreshPending {
+                refreshPending = false
+                Task { await refresh() }
+            }
+        }
 
+        var folderReachable = false
         do {
             let current = try await resolveSource()
+            try checkPhoneSession(session)
+            showLocalWorkspace()
             link = .ready(SourceInfo(name: current.displayName, detail: current.detail))
-            await refreshStorage(using: current)
+            folderReachable = true
+            await refreshStorage(using: current, session: session)
+            try checkPhoneSession(session)
 
             // 一轮扫描同时拿在位和回收站（/v1/tree 一次返回全部）。
             // 扫描失败时上面已经整轮抛错、界面沿用上一轮，不存在「回收站这一半失败」的中间态。
             // 扫描内部是同步网络调用（手机要 SAF 逐级下钻，秒级），
             // 必须扔出主线程 —— 否则开面板的第一轮刷新会把面板冻到扫完为止。
-            let snap = try await Task.detached(priority: .utility) {
-                try current.scan()
-            }.value
+            let task = Task.detached(priority: .utility) { try await current.refreshSnapshot() }
+            scanTask = task
+            defer { scanTask = nil }
+            let snap = try await withTaskCancellationHandler {
+                try await task.value
+            } onCancel: { task.cancel() }
+            try checkPhoneSession(session)
             // 这轮扫到的录音里，也许有「txt 在、索引没了」的。
             // 扫完再补一次，才能覆盖「转录发生在录音入库之前」那种顺序。
             // 目录已经全对上时它扫一遍就返回，几乎不花开销。
             applyRebuiltTranscripts(liveRemotePaths: snap.live.map(\.remotePath))
-            await syncTranscripts(using: current, recordings: snap.live + snap.trash)
+            await syncTranscripts(using: current, recordings: snap.live + snap.trash, session: session)
+            try checkPhoneSession(session)
             recordingsSharingEnabled = snap.recordingsEnabled
+            phoneRecordingsSharing = snap.recordingsEnabled
             let live = snap.live
             let livePaths = Set(live.map(\.remotePath))
             // 原位置已经又有同名文件，说明手机上现在是两份。
@@ -617,6 +705,7 @@ public func notifyPanelOpened() { panelOpenToken &+= 1 }
                 .subtracting(trash.map(\.remotePath))
                 .intersection(live.map(\.remotePath))
 
+            let hasBaseline = library.lastScanAt != nil
             let diff = library.apply(live + trash)
 
             recordings = live.sorted {
@@ -625,6 +714,7 @@ public func notifyPanelOpened() { panelOpenToken &+= 1 }
             }
             trashRecordings = trash.sorted { ($0.movedAt ?? .distantPast) > ($1.movedAt ?? .distantPast) }
             lastScanAt = Date()
+            recordingConnectionError = nil
             expireStaleMessage()
 
             // 每轮一行，方便对着手机现场核对到底是哪边不同步
@@ -644,22 +734,31 @@ public func notifyPanelOpened() { panelOpenToken &+= 1 }
             infoText = backHome.isEmpty ? nil
                 : (backHome.count == 1 ? L("手机上还原了 1 条")
                                        : L("手机上还原了 {0} 条", backHome.count))
-        } catch let e as SourceError {
-            if case .noSource = e {
-                link = .noDevice
-            } else {
-                link = .failed(L("连接异常"))
-                note(e.localizedDescription)
+            if automaticLocalTranscription && asrAvailable {
+                let targets = AutomaticTranscription.candidates(
+                    added: diff.added, hasBaseline: hasBaseline,
+                    completed: Set(recordings.compactMap { transcript(for: $0) == nil ? nil : $0.id }), running: transcribing)
+                if !targets.isEmpty {
+                    Task {
+                        guard automaticLocalTranscription, (try? checkPhoneSession(session)) != nil else { return }
+                        await transcribeRecordings(targets, automatic: true)
+                    }
+                }
             }
-            infoText = nil
+        } catch is CancellationError {
+            return
         } catch {
-            link = .failed(L("未知错误"))
-            note(error.localizedDescription)
-            infoText = nil
+            guard (try? checkPhoneSession(session)) != nil else { return }
+            recordingConnectionError = error.localizedDescription
+            if !folderReachable {
+                phoneFilesSharing = nil; phoneRecordingsSharing = nil
+                if let problem = error as? SourceError, case .noSource = problem { link = .noDevice }
+                else { link = .failed(L("手机共享暂不可用")) }
+            }
         }
     }
 
-    private func refreshStorage(using current: RecordingSource) async {
+    private func refreshStorage(using current: FileWeaveFolderSource, session: Int) async {
         let id = current.storageIdentity
         // Switch the whole series together; equal display names must never merge two phones.
         storageDeviceName = current.displayName
@@ -670,9 +769,11 @@ public func notifyPanelOpened() { panelOpenToken &+= 1 }
             storageIsCurrent = false
         }
         do {
-            guard let capacity = try await Task.detached(priority: .utility, operation: {
-                try current.storageCapacity()
-            }).value else {
+            let status = try await current.refreshStatus()
+            try checkPhoneSession(session)
+            phoneFilesSharing = status.filesSharing
+            if let recordingsSharing = status.recordingsSharing { phoneRecordingsSharing = recordingsSharing }
+            guard let capacity = status.storage, capacity.isValid else {
                 storageMessage = L("手机暂未提供容量，请更新手机端")
                 storageIsCurrent = false
                 return
@@ -690,6 +791,7 @@ public func notifyPanelOpened() { panelOpenToken &+= 1 }
                 NSLog(L("存储历史保存失败：%@"), error.localizedDescription)
             }
         } catch {
+            guard (try? checkPhoneSession(session)) != nil else { return }
             storageMessage = L("容量读取失败，稍后自动重试")
             storageIsCurrent = false
         }
@@ -744,8 +846,37 @@ public func notifyPanelOpened() { panelOpenToken &+= 1 }
             return
         }
         for rec in targets {
-            await transcribe(rec)
+            await transcribe(rec, openWhenFinished: false)
         }
+    }
+
+    /// Snapshot the group at click time, then process without changing list selection.
+    public func transcribeRecordings(_ targets: [Recording], automatic: Bool = false) async {
+        for target in targets {
+            if let index = transcriptionBatchQueue.firstIndex(where: { $0.recording.id == target.id }) {
+                if !automatic { transcriptionBatchQueue[index].automatic = false }
+            } else if !isTranscribing(target), transcript(for: target) == nil {
+                transcriptionBatchQueue.append((target, automatic))
+            }
+        }
+        guard !processingTranscriptionBatch else { return }
+        processingTranscriptionBatch = true
+        defer { processingTranscriptionBatch = false }
+        while !transcriptionBatchQueue.isEmpty {
+            guard !Task.isCancelled else {
+                transcriptionBatchQueue.removeAll()
+                return
+            }
+            let entry = transcriptionBatchQueue.removeFirst()
+            let rec = entry.recording
+            guard recordings.contains(where: { $0.id == rec.id }),
+                  transcript(for: rec) == nil, !isTranscribing(rec) else { continue }
+            await transcribe(rec, openWhenFinished: false)
+        }
+    }
+
+    func isQueuedForTranscription(_ recording: Recording) -> Bool {
+        transcriptionBatchQueue.contains { $0.recording.id == recording.id }
     }
 
     /// 下载当前筛选出来的全部条目到同一个目录
@@ -834,7 +965,7 @@ public func notifyPanelOpened() { panelOpenToken &+= 1 }
                     let pulled = try await Task.detached(priority: .userInitiated) {
                         try channel.download(rec, to: dest)
                     }.value
-                    library.markDownloaded(rec.id, localPath: pulled.path)
+                    library.markDownloaded(rec.id, localPath: pulled.path, device: channel.storageIdentity)
                 } catch {
                     failures += 1
                     note(L("「{0}」下载失败：{1}", rec.subject, error.localizedDescription))
@@ -865,7 +996,13 @@ public func notifyPanelOpened() { panelOpenToken &+= 1 }
     // MARK: 转录
 
     public func transcript(for rec: Recording) -> TranscriptRecord? {
-        library.transcript(for: rec.id)
+        guard let record = library.transcript(for: rec.id),
+              record.matches(rec, device: source?.storageIdentity) else { return nil }
+        return record
+    }
+
+    func audioTranscript(for id: AudioTranscriptID) -> TranscriptRecord? {
+        library.audioTranscript(for: id)
     }
 
     /// 最近一次生成的 TXT，底栏用来放「打开转录」入口
@@ -883,9 +1020,11 @@ public func notifyPanelOpened() { panelOpenToken &+= 1 }
     /// 面板当前是在看正常列表还是手机回收站
     @Published public var showTrashOnly: Bool = false
 
-    /// AI 摘要开关。关掉后只用本地预览（不联网）。
-    @Published public var aiSummaryEnabled: Bool {
-        didSet { UserDefaults.standard.set(aiSummaryEnabled, forKey: Keys.aiSummary) }
+    @Published public var automaticLocalTranscription: Bool {
+        didSet {
+            UserDefaults.standard.set(automaticLocalTranscription, forKey: Keys.automaticTranscription)
+            if !automaticLocalTranscription { transcriptionBatchQueue.removeAll { $0.automatic } }
+        }
     }
 
     /// nonisolated：SummaryService（非隔离上下文）要拿它当默认参数
@@ -893,7 +1032,7 @@ public func notifyPanelOpened() { panelOpenToken &+= 1 }
 
     /// 各类录音数量，用于筛选按钮上的计数
     public var kindCounts: [(kind: RecordingKind?, label: String, count: Int)] {
-        var base: [(RecordingKind?, String, Int)] = [(nil, L("全部"), visibleRecordings.count)]
+        var base: [(RecordingKind?, String, Int)] = []
         for k in RecordingKind.allCases where k != .other {
             base.append((k, k.label, visibleRecordings.filter { $0.kind == k }.count))
         }
@@ -985,18 +1124,35 @@ public func notifyPanelOpened() { panelOpenToken &+= 1 }
 
     /// 在应用内打开转录内容。失败时退回用系统程序打开。
     public func openTranscript(_ rec: Recording) {
-        guard let t = transcript(for: rec) else { return }
-        let url = URL(fileURLWithPath: t.txtPath)
+        openTranscript(id: rec.id, title: rec.subject)
+    }
+
+    struct LocalTranscript: Identifiable {
+        let id: String
+        let title: String
+        let date: Date
+    }
+
+    var localTranscripts: [LocalTranscript] {
+        transcripts.map { id, record in
+            let title = URL(fileURLWithPath: record.txtPath).deletingPathExtension().lastPathComponent
+            return LocalTranscript(id: id, title: title, date: record.createdAt)
+        }.sorted { $0.date > $1.date }
+    }
+
+    func openTranscript(id: String, title: String) {
+        guard let transcript = transcripts[id] ?? library.transcript(for: id) else { return }
+        let url = URL(fileURLWithPath: transcript.txtPath)
         guard FileManager.default.fileExists(atPath: url.path) else {
             // 文件没了就别留这条记录
-            library.removeTranscript(rec.id)
+            library.removeTranscript(id)
             transcripts = library.transcripts
             objectWillChange.send()
             note(L("转录文件已不在原位置：{0}", url.lastPathComponent))
             return
         }
-        if let doc = TranscriptDocument.parse(remotePath: rec.id,
-                                              title: rec.subject,
+        if let doc = TranscriptDocument.parse(remotePath: id,
+                                              title: title,
                                               txtURL: url) {
             reading = doc
         } else {
@@ -1028,9 +1184,15 @@ public func notifyPanelOpened() { panelOpenToken &+= 1 }
                     try? FileManager.default.removeItem(at: p)
                 }
                 if let t = transcript(for: rec) {
-                    try? FileManager.default.removeItem(at: URL(fileURLWithPath: t.txtPath))
-                    let sidecar = (t.txtPath as NSString).deletingPathExtension + ".json"
-                    try? FileManager.default.removeItem(atPath: sidecar)
+                    let shared = library.transcripts.contains { $0.key != rec.id && $0.value.txtPath == t.txtPath }
+                    if !shared {
+                        try? FileManager.default.removeItem(at: URL(fileURLWithPath: t.txtPath))
+                        let sidecar = (t.txtPath as NSString).deletingPathExtension + ".json"
+                        try? FileManager.default.removeItem(atPath: sidecar)
+                    }
+                    library.removeTranscript(rec.id)
+                    transcripts = library.transcripts
+                    transcriptText.removeValue(forKey: rec.id)
                 }
                 library.markDownloaded(rec.id, localPath: "")
             }
@@ -1041,7 +1203,8 @@ public func notifyPanelOpened() { panelOpenToken &+= 1 }
                                      size: rec.size,
                                      modifiedAt: rec.modifiedAt,
                                      trashPath: dest,
-                                     movedAt: Date()) {
+                                     movedAt: Date(), remoteId: rec.remoteId,
+                                     durationMillis: rec.durationMillis) {
                 trashRecordings.removeAll { $0.id == moved.id }
                 trashRecordings.insert(moved, at: 0)
             }
@@ -1071,13 +1234,24 @@ public func notifyPanelOpened() { panelOpenToken &+= 1 }
             return
         }
         for rec in targets {
-            await transcribe(rec)
+            await transcribe(rec, openWhenFinished: false)
         }
     }
 
     /// 按给定集合删除（确认框走这条路，不依赖当前勾选状态）
     public func trashSelectedIf(_ recs: [Recording], alsoRemoveLocal: Bool) async {
         for rec in recs { await trash(rec, alsoRemoveLocal: alsoRemoveLocal) }
+    }
+
+    public func requestTrashConfirmation(_ recs: [Recording]) {
+        pendingTrashConfirmation = recs.filter { !$0.isTrashed }
+    }
+
+    public func confirmPendingTrash() {
+        let targets = pendingTrashConfirmation
+        pendingTrashConfirmation = []
+        guard !targets.isEmpty else { return }
+        Task { await trashSelectedIf(targets, alsoRemoveLocal: false) }
     }
 
     /// 从手机回收站还原（拿回原路径）。
@@ -1358,46 +1532,42 @@ public func notifyPanelOpened() { panelOpenToken &+= 1 }
 
     // MARK: 摘要
 
-    /// 给已转录的录音补一句 AI 摘要
-    public func generateSummary(for rec: Recording, txtURL: URL) {
-        guard let cfg = SummaryService.loadConfig(from: SummaryService.defaultCredentialPath(),
-                                                 model: AppState.defaultSummaryModel) else {
-            NSLog(L("摘要跳过：找不到百炼凭据（%@）"),
-                  SummaryService.defaultCredentialPath().path)
+    func requestCloudSummary(for rec: Recording) {
+        guard transcript(for: rec) != nil, !cloudSummariesInProgress.contains(rec.id) else { return }
+        guard let config = SummaryService.loadConfig(from: SummaryService.defaultCredentialPath()),
+              let host = URL(string: config.endpoint)?.host else { note(L("请先配置阿里云百炼凭据。")); return }
+        let destination = host == "dashscope.aliyuncs.com" ? L("阿里云百炼") : host
+        pendingCloudSummary = CloudSummaryRequest(recording: rec, config: config, destination: destination)
+    }
+
+    func confirmCloudSummary() {
+        guard let request = pendingCloudSummary else { return }
+        pendingCloudSummary = nil
+        let rec = request.recording
+        guard !cloudSummariesInProgress.contains(rec.id), let record = transcript(for: rec) else { return }
+        guard let raw = try? String(contentsOfFile: record.txtPath, encoding: .utf8) else {
+            note(L("无法读取此录音的转录文本。"))
             return
         }
-        guard let raw = try? String(contentsOf: txtURL, encoding: .utf8) else { return }
-
+        cloudSummariesInProgress.insert(rec.id)
         library.updateTranscript(rec.id) { $0.summarizing = true }
         transcripts[rec.id] = library.transcript(for: rec.id)
 
         Task {
+            defer { cloudSummariesInProgress.remove(rec.id) }
             let text = raw.replacingOccurrences(of: "\n", with: " ")
             do {
-                let s = try await SummaryService.summarize(transcript: text, config: cfg)
+                let s = try await SummaryService.summarize(transcript: text, config: request.config)
                 library.updateTranscript(rec.id) {
                     $0.summary = s
                     $0.summarizing = false
                 }
             } catch {
-                NSLog(L("摘要失败: %@"), String(describing: error))
                 library.updateTranscript(rec.id) { $0.summarizing = false }
+                note(L("云端摘要生成失败，请重试。"))
             }
             transcripts[rec.id] = library.transcript(for: rec.id)
         }
-    }
-
-    /// 对所有已转录但还没有 AI 摘要的补一遍
-    public func summarizeAllMissing() {
-        for rec in recordings {
-            guard let t = transcript(for: rec), t.summary == nil, t.summarizing != true else { continue }
-            generateSummary(for: rec, txtURL: URL(fileURLWithPath: t.txtPath))
-        }
-    }
-
-    public var aiSummaryAvailable: Bool {
-        SummaryService.loadConfig(from: SummaryService.defaultCredentialPath(),
-                                  model: AppState.defaultSummaryModel) != nil
     }
 
     public func isTranscribing(_ rec: Recording) -> Bool { transcribing.contains(rec.id) }
@@ -1480,7 +1650,7 @@ public func notifyPanelOpened() { panelOpenToken &+= 1 }
     /// 其余（取音频断连、ffmpeg 抖、转写超时）都可能是暂时的。
     nonisolated static func isRetryableTranscriptionError(_ error: Error) -> Bool {
         switch error as? ASR.ASRError {
-        case .notInstalled, .scriptMissing: return false
+        case .notInstalled, .scriptMissing, .noSpeech: return false
         default: return true
         }
     }
@@ -1488,7 +1658,7 @@ public func notifyPanelOpened() { panelOpenToken &+= 1 }
     /// 转录一条录音：直接存到固定位置，不打断用户。
     /// 失败按 `retryDelay` 退避后自动重试，至多 `transcribeMaxAttempts` 次。
     /// - Parameter speakers: 0 表示自动判断人数
-    public func transcribe(_ rec: Recording, speakers: Int? = nil) async {
+    public func transcribe(_ rec: Recording, speakers: Int? = nil, openWhenFinished: Bool = true) async {
         guard !transcribing.contains(rec.id) else { return }
         if let reason = ASR.unavailableReason {
             note(reason)
@@ -1496,9 +1666,10 @@ public func notifyPanelOpened() { panelOpenToken &+= 1 }
         }
 
         let dir = transcriptFolder
-        let spk = speakers ?? defaultSpeakerHint(for: rec)
+        let session = phoneSession
 
         transcribing.insert(rec.id)
+        transcriptionFailures.remove(rec.id)
         transcriptProgress[rec.id] = 0
         phases[rec.id] = .fetching
         infoText = L("正在从手机取「{0}」…", rec.subject)
@@ -1510,9 +1681,11 @@ public func notifyPanelOpened() { panelOpenToken &+= 1 }
 
         for attempt in 1...Self.transcribeMaxAttempts {
             do {
-                try await runTranscriptionPass(rec, speakers: spk, dir: dir)
+                try checkPhoneSession(session)
+                try await runTranscriptionPass(rec, speakers: speakers, dir: dir, session: session, openWhenFinished: openWhenFinished)
                 return
             } catch {
+                if error is CancellationError || Task.isCancelled { return }
                 if attempt < Self.transcribeMaxAttempts,
                    Self.isRetryableTranscriptionError(error),
                    !Task.isCancelled {
@@ -1529,13 +1702,8 @@ public func notifyPanelOpened() { panelOpenToken &+= 1 }
                     continue
                 }
                 NSLog(L("转录失败 %@: %@"), rec.subject, String(describing: error))
+                transcriptionFailures.insert(rec.id)
                 note(L("「{0}」转录失败：{1}", rec.subject, error.localizedDescription))
-                // 失败时不留下半成品 txt
-                let stem = (rec.fileName as NSString).deletingPathExtension
-                let junk = dir.appendingPathComponent("\(stem).txt")
-                if FileManager.default.fileExists(atPath: junk.path) {
-                    try? FileManager.default.removeItem(at: junk)
-                }
                 return
             }
         }
@@ -1543,101 +1711,115 @@ public func notifyPanelOpened() { panelOpenToken &+= 1 }
 
     /// 单次转录尝试：取音频（已有副本则复用）→ 转码 → 转写 → 落库。
     /// 中途任何一步抛错都交给调用方决定要不要重试；成功路径在这里全部收尾。
-    private func runTranscriptionPass(_ rec: Recording, speakers spk: Int, dir: URL) async throws {
+    private func runTranscriptionPass(_ rec: Recording, speakers: Int?, dir: URL, session: Int, openWhenFinished: Bool) async throws {
         let channel = try await resolveSource()
-
-        // 音频：已有本地副本就复用，避免重复下载
+        try checkPhoneSession(session)
         let audioSource: URL
-        if let existing = libraryPath(for: rec), FileManager.default.fileExists(atPath: existing.path) {
+        if library.entries[rec.id]?.downloadedDevice == channel.storageIdentity,
+           let existing = libraryPath(for: rec), FileManager.default.fileExists(atPath: existing.path) {
             audioSource = existing
             infoText = L("复用已有音频「{0}」", rec.subject)
         } else {
-            let dest = destination(for: rec, in: dir)
+            let phoneDirectory = dir.appendingPathComponent("Audio Sources", isDirectory: true)
+                .appendingPathComponent(channel.fp, isDirectory: true)
+            let dest = destination(for: rec, in: phoneDirectory)
             downloading.insert(rec.id)
-            let pulled: URL
-            do {
-                pulled = try await Task.detached(priority: .userInitiated) {
-                    try channel.download(rec, to: dest)
-                }.value
-            } catch {
-                downloading.remove(rec.id)
-                throw error
-            }
-            downloading.remove(rec.id)
-            library.markDownloaded(rec.id, localPath: pulled.path)
-            audioSource = pulled
+            defer { downloading.remove(rec.id) }
+            audioSource = try await Task.detached(priority: .userInitiated) {
+                try channel.download(rec, to: dest)
+            }.value
+            try checkPhoneSession(session)
+            library.markDownloaded(rec.id, localPath: audioSource.path, device: channel.storageIdentity)
         }
-
-        // 转码到 16kHz 单声道，临时文件放同一目录下的 .asr 临时区
-        let workDir = dir.appendingPathComponent(".asr-tmp", isDirectory: true)
-        let stem = (rec.fileName as NSString).deletingPathExtension
-        let wav = workDir.appendingPathComponent("\(stem).wav")
-        phases[rec.id] = .converting
-        infoText = L("正在转换音频格式…")
-        try await ASR.convertToWav(input: audioSource, output: wav)
-
-        let txtOut = dir.appendingPathComponent("\(stem).txt")
+        let id = try await AudioTranscriptID.identify(audioSource, device: channel.storageIdentity)
+        try checkPhoneSession(session)
         phases[rec.id] = .transcribing
-        infoText = L("正在转录「{0}」…", rec.subject)
-
-        let outcome = try await ASR.transcribe(
-            wav: wav,
-            txtOut: txtOut,
-            speakers: spk,
-            onMeta: { [weak self] dur in
-                Task { @MainActor in
-                    self?.infoText = L("正在转录「{0}」…（音频 {1} 秒）", rec.subject, Int(dur.rounded()))
-                }
-            },
-            onProgress: { [weak self] p in
-                Task { @MainActor in self?.transcriptProgress[rec.id] = p }
-            }
+        var record = try await localAudioTranscript(
+            id: id, url: audioSource, folder: dir, speakers: speakers ?? defaultSpeakerHint(for: rec),
+            requestedSpeakers: speakers, progressID: rec.id
         )
-
-        let record = TranscriptRecord(
-            txtPath: outcome.txtURL.path,
-            sentenceCount: outcome.sentenceCount,
-            speakerCount: outcome.speakerCount,
-            model: outcome.model,
-            audioDuration: outcome.audioDuration,
-            inferSeconds: outcome.inferSeconds,
-            createdAt: Date()
-        )
+        try checkPhoneSession(session)
+        // Keep older phones' local results when their recordings had the same relative path.
+        if let previous = library.transcript(for: rec.id), let previousID = previous.audioID, previousID != id {
+            library.transcripts[previousID.libraryKey] = previous
+        }
+        let previous = library.transcript(for: rec.id)
+        record.phoneSynced = previous?.txtPath == record.txtPath && previous?.audioID == id ? previous?.phoneSynced : nil
+        record.recordingSize = rec.size
+        record.recordingModifiedMillis = rec.modifiedMillis
+        library.transcripts.removeValue(forKey: id.libraryKey)
         library.saveTranscript(rec.id, record: record)
-        transcripts[rec.id] = record
+        transcripts = library.transcripts
         lastTranscriptURL = URL(fileURLWithPath: record.txtPath)
-        await syncTranscripts(using: channel, recordings: [rec])
-
-        // 本地预览：瞬时、不联网，作为第二行内容
-        let raw = (try? String(contentsOf: outcome.txtURL, encoding: .utf8)) ?? ""
-        let preview = SummaryService.localPreview(from: raw)
-        library.updateTranscript(rec.id) { $0.preview = preview }
-        transcripts[rec.id] = library.transcript(for: rec.id)
         indexTranscript(rec)
-
-        // 转录过就算处理过了：单独把这条从「新增」里去掉。
-        // 不能推水位线 —— 那会把它之前所有新增一并标成已读。
-        if library.isNew(rec) {
-            library.markIndividuallySeen(rec.id)
-            objectWillChange.send()
-        }
-
-        // AI 摘要：走本地已有的百炼凭据，可在菜单里关掉
-        if aiSummaryEnabled {
-            generateSummary(for: rec, txtURL: outcome.txtURL)
-        }
-
-        // 清理临时 wav 与空目录
-        try? FileManager.default.removeItem(at: wav)
-        if let left = try? FileManager.default.contentsOfDirectory(atPath: workDir.path),
-           left.isEmpty {
-            try? FileManager.default.removeItem(at: workDir)
-        }
-
+        if library.isNew(rec) { library.markIndividuallySeen(rec.id) }
+        await syncTranscripts(using: channel, recordings: [rec], session: session)
+        try checkPhoneSession(session)
         note(nil)
-        infoText = L("「{0}」转录完成 · {1} 句 / {2} 人", rec.subject, outcome.sentenceCount, outcome.speakerCount)
-        // 转录完直接把内容摊开，用户点一下就想看结果
-        openTranscript(rec)
+        infoText = L("「{0}」转录完成 · {1} 句 / {2} 人", rec.subject, record.sentenceCount, record.speakerCount)
+        if openWhenFinished { openTranscript(rec) }
+    }
+
+    /// Hold the selected bytes independently of the disposable preview slot while this request is queued.
+    func transcribePreview(_ audio: PreviewAudioFile) async throws {
+        if audioTranscript(for: audio.id) != nil { return }
+        if let message = ASR.unavailableReason { throw SourceError.server(message) }
+        let fm = FileManager.default
+        let scratch = fm.temporaryDirectory.appendingPathComponent("FileWeaveAudio-" + UUID().uuidString, isDirectory: true)
+        try fm.createDirectory(at: scratch, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        defer { try? fm.removeItem(at: scratch) }
+        let input = scratch.appendingPathComponent(audio.url.lastPathComponent)
+        do {
+            try fm.linkItem(at: audio.url, to: input)
+        } catch {
+            // Volumes that cannot share a hard link still need an independent preview lifetime.
+            try fm.copyItem(at: audio.url, to: input)
+        }
+        let key = audio.id.libraryKey
+        transcribing.insert(key)
+        defer { transcribing.remove(key) }
+        _ = try await localAudioTranscript(id: audio.id, url: input, folder: transcriptFolder, speakers: 0)
+    }
+
+    private func localAudioTranscript(id: AudioTranscriptID, url: URL, folder: URL, speakers: Int,
+                                      requestedSpeakers: Int? = nil, progressID: String? = nil) async throws -> TranscriptRecord {
+        if requestedSpeakers == nil, let existing = audioTranscript(for: id) { return existing }
+        return try await audioQueue.run(id, requestedSpeakers: requestedSpeakers) { [self] in
+            let fm = FileManager.default
+            let stem = url.deletingPathExtension().lastPathComponent
+            // Separate generations also preserve a good transcript when a manual re-run fails.
+            let output = folder.appendingPathComponent("Audio", isDirectory: true)
+                .appendingPathComponent(UUID().uuidString, isDirectory: true)
+            try fm.createDirectory(at: output, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            let wav = output.appendingPathComponent(stem).appendingPathExtension("wav")
+            let txt = output.appendingPathComponent(stem).appendingPathExtension("txt")
+            var completed = false
+            defer {
+                try? fm.removeItem(at: completed ? wav : output)
+            }
+            if let progressID { phases[progressID] = .converting }
+            try await ASR.convertToWav(input: url, output: wav)
+            if let progressID { phases[progressID] = .transcribing }
+            let outcome = try await ASR.transcribe(wav: wav, txtOut: txt, speakers: speakers,
+                onProgress: { [weak self] value in
+                    guard let progressID else { return }
+                    Task { @MainActor in
+                        guard let self, self.transcribing.contains(progressID) else { return }
+                        self.transcriptProgress[progressID] = value
+                    }
+                })
+            let raw = try String(contentsOf: outcome.txtURL, encoding: .utf8)
+            var record = TranscriptRecord(txtPath: outcome.txtURL.path, sentenceCount: outcome.sentenceCount,
+                                          speakerCount: outcome.speakerCount, model: outcome.model,
+                                          audioDuration: outcome.audioDuration, inferSeconds: outcome.inferSeconds,
+                                          createdAt: Date(), preview: SummaryService.localPreview(from: raw))
+            record.audioID = id
+            library.saveTranscript(id.libraryKey, record: record)
+            transcripts[id.libraryKey] = record
+            lastTranscriptURL = outcome.txtURL
+            completed = true
+            return record
+        }
     }
 
     /// 下载全部新增：问一次目录。
@@ -1701,7 +1883,10 @@ extension AppState {
             transcribing.insert(last.id); transcriptProgress[last.id] = 0.56
             infoText = L("正在转录录音")
         }
-        if DebugPreview.mode == "failure" { errorText = L("手机不在线：确认手机 FileWeave 在运行、共享文件夹开着，且和这台 Mac 连的是同一个 Wi-Fi") }
+        if DebugPreview.mode == "failure" {
+            link = .failed(L("连接异常"))
+            recordingConnectionError = L("手机未连接。请打开手机 FileWeave 和文件夹共享，并确认两端在同一局域网内或已用同一账号连接 Tailscale。")
+        }
         if DebugPreview.mode == "transcript", let first = recordings.first {
             reading = TranscriptDocument(remotePath: first.id, title: first.subject, duration: "00:03:00", generatedAt: "",
                 model: "Paraformer", summary: "", segments: [

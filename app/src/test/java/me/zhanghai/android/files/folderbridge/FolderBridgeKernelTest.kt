@@ -70,7 +70,11 @@ class FolderBridgeKernelTest {
 
     private val backend = FakeBackend()
     private val transcripts = mutableMapOf<String, String>()
-    private val kernel = FolderBridgeKernel(backend, TOKEN, "Test Model") { path, text -> transcripts[path] = text }
+    private var receivedAudioDigest: String? = null
+    private val kernel = FolderBridgeKernel(backend, TOKEN, "Test Model") { path, text, digest ->
+        transcripts[path] = text
+        receivedAudioDigest = digest
+    }
 
     @Test fun transcriptsRequireAuthAndSafePath() {
         assertEquals(401, request("POST", "/v1/transcript?path=a.m4a", "hello", token = null).status)
@@ -78,6 +82,11 @@ class FolderBridgeKernelTest {
         assertEquals(400, request("POST", "/v1/transcript?path=../a", "hello").status)
         assertEquals(200, request("POST", "/v1/transcript?path=Call/a.m4a", "转录文本").status)
         assertEquals("转录文本", transcripts["Call/a.m4a"])
+        assertEquals(null, receivedAudioDigest)
+        val digest = "0123456789abcdef".repeat(4)
+        assertEquals(400, request("POST", "/v1/transcript?path=Call/a.m4a&sha256=partial", "word").status)
+        assertEquals(200, request("POST", "/v1/transcript?path=Call/a.m4a&sha256=$digest", "word").status)
+        assertEquals(digest, receivedAudioDigest)
         assertEquals(200, request("POST", "/v1/transcript?path=Call/a.m4a", "更新").status)
         assertEquals(1, transcripts.size)
     }
@@ -88,6 +97,41 @@ class FolderBridgeKernelTest {
         request("GET", "/v1/tree")
         backend.listFailure = IllegalStateException("Must not scan")
         assertTrue(request("GET", "/v1/status").bodyText.contains("\"files\":2"))
+    }
+
+    @Test fun screenshotThumbnailRequiresPairingScopeAndBoundedResponse() {
+        val route = "/v1/screenshots/thumbnail?path=Pictures%2FScreenshots%2Ffixture.png"
+        var size = 3
+        var reads = 0
+        kernel.screenshotsBackend = { backend }
+        kernel.screenshotThumbnail = { path ->
+            assertEquals("Pictures/Screenshots/fixture.png", path)
+            reads++
+            ByteArray(size) { 42 }
+        }
+        assertEquals(401, request("GET", route, token = null).status)
+        assertEquals(404, request("GET", "/v1/screenshots/thumbnail?path=..%2Fsecret").status)
+        assertEquals(0, reads)
+        val thumbnail = request("GET", route)
+        assertEquals(200, thumbnail.status)
+        assertEquals("image/jpeg", thumbnail.header("Content-Type"))
+        assertArrayEquals(ByteArray(3) { 42 }, thumbnail.body)
+        size = ScreenshotBackend.MAX_THUMBNAIL_BYTES + 1
+        assertEquals(404, request("GET", route).status)
+        kernel.screenshotsBackend = { null }
+        assertEquals(403, request("GET", route).status)
+    }
+
+    @Test fun screenshotRetryRequiresAuthenticatedPost() {
+        val retryRequests = mutableListOf<Boolean>()
+        kernel.screenshotSyncStatus = { retry -> retryRequests += retry; "{}" }
+        val route = "/v1/screenshots/sync"
+        assertEquals(401, request("POST", route, token = null).status)
+        assertEquals(405, request("DELETE", route).status)
+        assertTrue(retryRequests.isEmpty())
+        assertEquals(200, request("GET", route).status)
+        assertEquals(200, request("POST", route).status)
+        assertEquals(listOf(false, true), retryRequests)
     }
 
     private fun request(method: String, target: String, body: String? = null,
@@ -387,6 +431,46 @@ class FolderBridgeKernelTest {
     }
 
     // ---------------------------------------------------------------- Routing & limits
+
+    @Test fun recordingDurationIsOptionalAndMetadataFailureDoesNotHideFiles() {
+        seedFiles()
+        kernel.recordingDurationMillis = { 65000L }
+        assertTrue(request("GET", "/v1/tree").bodyText.contains("\"durationMillis\":65000"))
+        kernel.recordingDurationMillis = { throw IllegalStateException("Invalid audio metadata") }
+        val response = request("GET", "/v1/tree")
+        assertEquals(200, response.status)
+        assertTrue(response.bodyText.contains("\"ok\":true"))
+        assertFalse(response.bodyText.contains("durationMillis"))
+    }
+
+    @Test fun fileOperationsRequireAuthenticationAndPostBeforeInvokingPhoneJobs() {
+        var calls = 0
+        kernel.fileOperation = { body -> calls++; assertEquals("{}", body); "{\"queued\":true}" }
+        assertEquals(401, request("POST", "/v1/operations", body = "{}", token = null).status)
+        assertEquals(405, request("GET", "/v1/operations").status)
+        assertEquals(0, calls)
+        assertEquals("{\"queued\":true}", request("POST", "/v1/operations", body = "{}").bodyText)
+        assertEquals(1, calls)
+        kernel.fileOperation = { throw IllegalArgumentException("Destination already exists") }
+        val failed = request("POST", "/v1/operations", body = "{}")
+        assertEquals(400, failed.status)
+        assertEquals("{\"ok\":false,\"error\":\"Destination already exists\"}", failed.bodyText)
+        kernel.fileOperation = null
+        assertEquals(501, request("POST", "/v1/operations", body = "{}").status)
+    }
+
+    @Test fun shareHistoryRequiresPairingAndRejectsWrongMethods() {
+        var calls = 0
+        kernel.shareHistory = { body -> calls++; body ?: "{\"entries\":[]}" }
+        assertEquals(401, request("GET", "/v1/shares", token = null).status)
+        assertEquals(401, request("POST", "/v1/shares", body = "{}", token = "bad").status)
+        assertEquals(0, calls)
+        assertEquals(405, request("DELETE", "/v1/shares").status)
+        assertEquals(200, request("GET", "/v1/shares").status)
+        assertEquals("{\"action\":\"clear\"}", request("POST", "/v1/shares", body = "{\"action\":\"clear\"}").bodyText)
+        kernel.shareHistory = null
+        assertEquals(501, request("GET", "/v1/shares").status)
+    }
 
     @Test
     fun unknownEndpointsGet404AndWrongMethodsGet405() {

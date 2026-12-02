@@ -2,6 +2,7 @@ package me.zhanghai.android.files.viewer.audio
 
 import me.zhanghai.android.files.ui.ActionPanel
 import androidx.appcompat.widget.PopupMenu
+import android.content.Intent
 import android.view.Menu
 import android.view.MenuItem
 import android.view.LayoutInflater
@@ -13,11 +14,19 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.lifecycleScope
 import androidx.media3.common.Player
 import androidx.media3.ui.TimeBar
+import java8.nio.file.Path
 import java.util.Locale
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import me.zhanghai.android.files.R
 import me.zhanghai.android.files.databinding.AudioBarBinding
+import me.zhanghai.android.files.folderbridge.TranscriptActivity
+import me.zhanghai.android.files.folderbridge.TranscriptStore
 
 /** A themed playback dock; its height is reserved inside the file browser, below the drawer. */
 @androidx.media3.common.util.UnstableApi
@@ -31,6 +40,10 @@ class AudioBar(private val fragment: androidx.fragment.app.Fragment, parent: Fra
     private var started = false
     private var scrubPlayer: Player? = null
     private var scrubIndex = -1
+    private var transcriptTrack: Path? = null
+    private var transcriptRevision = -1L
+    private var transcriptLookup: Job? = null
+    private var transcriptKey: String? = null
     private val observer: () -> Unit = { update() }
     private val tick = Runnable { update() }
 
@@ -67,6 +80,12 @@ class AudioBar(private val fragment: androidx.fragment.app.Fragment, parent: Fra
                 }.show()
         }
         binding.audioQueue.setOnClickListener { showQueue() }
+        binding.audioTranscript.setOnClickListener {
+            val key = transcriptKey ?: return@setOnClickListener
+            if (currentTrack() == transcriptTrack) fragment.startActivity(
+                Intent(context, TranscriptActivity::class.java).putExtra(TranscriptActivity.EXTRA_TRANSCRIPT, key)
+            )
+        }
         binding.audioRepeat.setOnClickListener {
             val p = AudioPlayback.player ?: return@setOnClickListener
             val labels = intArrayOf(R.string.fw_repeat_off, R.string.fw_repeat_all, R.string.fw_repeat_one, R.string.fw_repeat_shuffle)
@@ -108,6 +127,7 @@ class AudioBar(private val fragment: androidx.fragment.app.Fragment, parent: Fra
                 started = false
                 AudioPlayback.removeObserver(observer)
                 binding.root.removeCallbacks(tick)
+                refreshTranscript(null)
                 // Disabling the time bar cancels an unfinished drag without seeking.
                 binding.audioProgress.isEnabled = false
                 scrubPlayer = null
@@ -178,6 +198,7 @@ class AudioBar(private val fragment: androidx.fragment.app.Fragment, parent: Fra
         binding.root.removeCallbacks(tick)
         if (!started) return
         val p = AudioPlayback.player
+        refreshTranscript(currentTrack())
         host.visibility = if (p == null) View.GONE else View.VISIBLE
         reserveSpace()
         if (p == null) {
@@ -229,6 +250,26 @@ class AudioBar(private val fragment: androidx.fragment.app.Fragment, parent: Fra
         binding.audioProgress.contentDescription = context.getString(R.string.fw_audio_position,
             binding.audioPosition.text, binding.audioDuration.text)
         binding.root.postDelayed(tick, 500)
+    }
+
+    private fun currentTrack(): Path? = AudioPlayback.player?.let { AudioPlayback.paths.getOrNull(it.currentMediaItemIndex) }
+
+    private fun refreshTranscript(track: Path?) {
+        val revision = TranscriptStore.revision
+        if (track == transcriptTrack && revision == transcriptRevision) return
+        transcriptTrack = track
+        transcriptRevision = revision
+        transcriptLookup?.cancel()
+        transcriptKey = null
+        binding.audioTranscript.visibility = View.GONE
+        if (track == null) return
+        transcriptLookup = fragment.viewLifecycleOwner.lifecycleScope.launch {
+            val key = withContext(Dispatchers.IO) { TranscriptStore.match(context, track) }
+            if (started && track == currentTrack() && revision == TranscriptStore.revision) {
+                transcriptKey = key
+                binding.audioTranscript.visibility = if (key != null) View.VISIBLE else View.GONE
+            }
+        }
     }
 
     private fun dp(value: Int) = (value * context.resources.displayMetrics.density).toInt()

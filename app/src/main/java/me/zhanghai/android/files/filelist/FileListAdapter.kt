@@ -101,9 +101,16 @@ class FileListAdapter(
     var viewType: FileViewType
         get() = _viewType
         set(value) {
+            if (this::_viewType.isInitialized && _viewType == value) {
+                return
+            }
+            val hadViewType = this::_viewType.isInitialized
             _viewType = value
-            if (!isSearching) {
-                super.replace(list, true)
+            if (hadViewType && itemCount > 0) {
+                // The item count and order did not change. Clearing and reinserting the whole
+                // list makes GridLayoutManager lose its visible anchor while the span count is
+                // also changing, which can jump the list to its end.
+                notifyDataSetChanged()
             }
         }
 
@@ -225,15 +232,18 @@ class FileListAdapter(
         val viewType = FileViewType.entries[viewType]
         val inflater = parent.context.layoutInflater
         val holder = when (viewType) {
-            FileViewType.LIST, FileViewType.PREVIEW, FileViewType.COMPACT -> {
+            FileViewType.LIST, FileViewType.PREVIEW, FileViewType.COMPACT,
+            FileViewType.EXTRA_COMPACT, FileViewType.DENSE -> {
                 val binding = FileItemListBinding.inflate(inflater, parent, false)
-                if (viewType == FileViewType.COMPACT) {
-                    binding.itemLayout.layoutParams.height = ViewGroup.LayoutParams.WRAP_CONTENT
-                    binding.itemLayout.minimumHeight = (56 * parent.resources.displayMetrics.density).toInt()
-                    val padding = (4 * parent.resources.displayMetrics.density).toInt()
-                    binding.itemLayout.setPadding(0, padding, 0, padding)
-                    binding.nameText.textSize = 14f
-                }
+                val style = FileListLayout.itemStyle(viewType)
+                val density = parent.resources.displayMetrics.density
+                binding.itemLayout.layoutParams.height = ViewGroup.LayoutParams.WRAP_CONTENT
+                binding.itemLayout.minimumHeight = (style.minimumHeightDp * density).toInt()
+                val verticalPadding = (style.verticalPaddingDp * density).toInt()
+                binding.itemLayout.setPadding(0, verticalPadding, 0, verticalPadding)
+                binding.nameText.textSize = style.nameTextSp
+                binding.descriptionText.textSize = style.detailsTextSp
+                binding.locationText.textSize = style.pathTextSp
                 ViewHolder(binding)
             }
             FileViewType.GRID -> ViewHolder(FileItemGridBinding.inflate(inflater, parent, false))
@@ -396,6 +406,7 @@ class FileListAdapter(
         val isArchivePath = path.isArchivePath
         menu.findItem(R.id.action_fw_encrypt).isVisible = !isDirectory && !isArchivePath
         menu.findItem(R.id.action_fw_send_mac).isVisible = !isArchivePath
+        menu.findItem(R.id.action_fw_upload_mac).isVisible = attributes.isRegularFile
         menu.findItem(R.id.action_copy)
             .setTitle(if (isArchivePath) R.string.file_item_action_extract else R.string.copy)
         menu.findItem(R.id.action_delete).isVisible = !isReadOnly
@@ -408,6 +419,7 @@ class FileListAdapter(
                 R.id.action_fw_encrypt -> { listener.encryptFile(file); true }
                 R.id.action_lan_share -> { listener.shareOnLan(file); true }
                 R.id.action_fw_send_mac -> { listener.sendToMac(file); true }
+                R.id.action_fw_upload_mac -> { listener.uploadToMac(file); true }
                 R.id.action_open_with -> {
                     listener.openFileWith(file)
                     true
@@ -573,6 +585,7 @@ class FileListAdapter(
         fun shareOnLan(file: FileItem)
 
         fun sendToMac(file: FileItem)
+        fun uploadToMac(file: FileItem)
         fun openFileWith(file: FileItem)
         fun cutFile(file: FileItem)
         fun copyFile(file: FileItem)

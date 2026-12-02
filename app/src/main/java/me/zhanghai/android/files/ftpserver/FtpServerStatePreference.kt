@@ -12,6 +12,7 @@ import androidx.annotation.StyleRes
 import androidx.lifecycle.Observer
 import androidx.preference.SwitchPreferenceCompat
 import me.zhanghai.android.files.R
+import me.zhanghai.android.files.settings.confirmPhoneServerStart
 
 class FtpServerStatePreference : SwitchPreferenceCompat {
     private val observer = Observer<FtpServerService.State> { onStateChanged(it) }
@@ -62,6 +63,8 @@ class FtpServerStatePreference : SwitchPreferenceCompat {
     }
 
     override fun onClick() {
-        FtpServerService.toggle(context)
+        if (FtpServerService.stateLiveData.value == FtpServerService.State.STOPPED) {
+            confirmPhoneServerStart(context, webDav = false) { FtpServerService.start(context) }
+        } else FtpServerService.toggle(context)
     }
 }

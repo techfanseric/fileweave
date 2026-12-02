@@ -14,7 +14,7 @@ import java.io.IOException
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
-import me.zhanghai.android.files.bridge.BridgeClient
+import me.zhanghai.android.files.bridge.BackgroundConnections
 import me.zhanghai.android.files.bridge.BridgeStore
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.RequestBody.Companion.toRequestBody
@@ -341,7 +341,7 @@ class FolderBridgeObserver(context: Context, private val backend: FolderBridgeBa
         } catch (_: Exception) {
             null
         } ?: return
-        val client = BridgeClient(config)
+        val client = BackgroundConnections.automaticClient(config) ?: return
         try {
             val body = JSONObject()
                 .put("type", "folder-update")
@@ -358,7 +358,7 @@ class FolderBridgeObserver(context: Context, private val backend: FolderBridgeBa
             }
         } catch (_: Exception) {
         } finally {
-            client.close()
+            BackgroundConnections.releaseClient(client)
         }
     }
 

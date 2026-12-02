@@ -2,6 +2,7 @@
 """FileWeave local Mac bridge: authenticated, certificate-pinned HTTPS; no cloud service."""
 import argparse
 import contextlib
+import fcntl
 import hashlib
 import hmac
 import json
@@ -11,6 +12,8 @@ import os
 from pathlib import Path
 import re
 import secrets
+import selectors
+import shutil
 import socket
 import ssl
 import subprocess
@@ -20,6 +23,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit, parse_qs, urlencode
 from pairing import Pairing
+from tailnet_discovery import TAILNET_IPV4, TailnetDiscovery
 
 MAX_FILE = 8 * 1024**3
 MAX_TEXT = 256 * 1024
@@ -40,24 +44,29 @@ class Bridge(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
 
-    def __init__(self, address, state, clipboard=None):
+    def __init__(self, address, state, clipboard=None, downloads=None, notify_parent=None):
+        self.notify_parent = notify_parent or (lambda event: None)
         self.state = Path(state)
         self.state.mkdir(parents=True, exist_ok=True, mode=0o700)
         os.chmod(self.state, 0o700)
         self.shared = self.state / 'shared'
-        self.inbox = self.state / 'inbox'
+        self.downloads = Path(downloads) if downloads is not None else self.state / 'downloads-test'
+        self.transfer_history = self.state / 'transfer-history.jsonl'
         # Real-time "folder updated" events from the phone's folder share, consumed by the
         # menu bar app which polls this file instead of polling the phone.
         self.folder_events = self.state / 'folder-events.jsonl'
         self.shared.mkdir(exist_ok=True)
-        self.inbox.mkdir(exist_ok=True)
+        self.downloads.mkdir(parents=True, exist_ok=True)
+        self.migrate_legacy_inbox()
         self.clipboard = clipboard or MacClipboard()
         self.clipboard_lock = threading.Lock()
-        # One memory-only received value, never a clipboard history or disk snapshot.
+        # Bounded, memory-only history. Clipboard contents are never persisted.
         self.received_clipboard = None
+        self.received_clipboards = []
         self.events_lock = threading.Lock()
         self.peers_lock = threading.Lock()
         self.active_peers = {}
+        self.tailnet = TailnetDiscovery()
         credentials = self.state / 'credentials.json'
         if credentials.exists():
             self.token = json.loads(credentials.read_text())['token']
@@ -77,7 +86,7 @@ class Bridge(ThreadingHTTPServer):
         os.chmod(key, 0o600)
         der = ssl.PEM_cert_to_DER_cert(self.cert.read_text())
         self.pin = hashlib.sha256(der).hexdigest()
-        self.pairings = Pairing(self.state, self.pin)
+        self.pairings = Pairing(self.state, self.pin, lambda: self.notify_parent(b"p"))
         self.folder_lock = threading.Lock()
         super().__init__(address, Handler)
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -85,8 +94,60 @@ class Bridge(ThreadingHTTPServer):
         ctx.load_cert_chain(str(self.cert), str(key))
         self.socket = ctx.wrap_socket(self.socket, server_side=True)
 
+    def unique_download_target(self, name):
+        target = self.downloads / name
+        if not target.exists() and not target.is_symlink():
+            return target
+        source = Path(name)
+        stem, suffix = source.stem, source.suffix
+        number = 2
+        while True:
+            candidate = self.downloads / f'{stem} {number}{suffix}'
+            if not candidate.exists() and not candidate.is_symlink():
+                return candidate
+            number += 1
+
+    def record_transfer(self, name, path=None, status='completed', source='phone'):
+        event = {'id': secrets.token_hex(16), 'time': time.time(), 'name': name,
+                 'path': str(path) if path is not None else None,
+                 'status': status, 'source': source}
+        encoded = (json.dumps(event, ensure_ascii=False, separators=(',', ':')) + '\n').encode('utf-8')
+        descriptor = os.open(self.transfer_history, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX)
+            os.write(descriptor, encoded)
+        finally:
+            fcntl.flock(descriptor, fcntl.LOCK_UN)
+            os.close(descriptor)
+        self.notify_parent(b"t")
+
+    def migrate_legacy_inbox(self):
+        legacy = self.state / 'inbox'
+        if not legacy.is_dir():
+            return
+        for item in legacy.iterdir():
+            if item.name.startswith(('.incoming-', '.fileweave-incoming-')):
+                continue
+            try:
+                target = self.unique_download_target(item.name)
+                shutil.move(str(item), str(target))
+                self.record_transfer(target.name, target, source='legacy-inbox')
+            except OSError:
+                continue
+        try:
+            legacy.rmdir()
+        except OSError:
+            pass
+
     def pairing(self, host):
         return 'fileweave://pair?' + urlencode({'host': host, 'port': self.server_port, 'pin': self.pin, 'token': self.token})
+
+    def status(self):
+        status = {'protocol': 1, 'name': socket.gethostname(), 'maxFileBytes': MAX_FILE}
+        host = self.tailnet.host()
+        if host:
+            status['tailnetHost'] = host
+        return status
 
     def folder_ca(self):
         # A dedicated CA for phone folder-share certificates; its key never leaves this Mac.
@@ -152,14 +213,16 @@ class Bridge(ThreadingHTTPServer):
             address = ipaddress.ip_address(host)
         except ValueError:
             return
-        if not address.is_private or address.is_loopback or address.is_unspecified:
+        if address.is_loopback or address.is_unspecified:
+            return
+        if not (address.is_private or address in TAILNET_IPV4):
             return
         now = time.time()
         with self.peers_lock:
             previous = self.active_peers.get(device)
-            if previous and previous['host'] == host and now - previous['seen'] < 5:
+            if previous and previous['host'] == host and 0 <= now - previous['seen'] < 5:
                 return
-            self.active_peers = {key: value for key, value in self.active_peers.items() if now - value['seen'] < 120}
+            self.active_peers = {key: value for key, value in self.active_peers.items() if 0 <= now - value['seen'] < 120}
             self.active_peers[device] = {'device': device, 'host': host, 'seen': now}
             values = sorted(self.active_peers.values(), key=lambda value: value['seen'], reverse=True)[:32]
             temporary = self.state / ('.active-peers-' + secrets.token_hex(8))
@@ -167,6 +230,7 @@ class Bridge(ThreadingHTTPServer):
                 with open(temporary, 'x', opener=lambda path, flags: os.open(path, flags, 0o600)) as output:
                     json.dump(values, output)
                 os.replace(temporary, self.state / 'active-peers.json')
+                self.notify_parent(b"a")
             finally:
                 temporary.unlink(missing_ok=True)
 
@@ -233,7 +297,20 @@ class Handler(BaseHTTPRequestHandler):
         try:
             endpoint, query = self.endpoint()
             if endpoint == '/v1/status':
-                self.json(200, {'protocol': 1, 'name': socket.gethostname(), 'maxFileBytes': MAX_FILE})
+                self.json(200, self.server.status())
+            elif endpoint == '/v1/highlight':
+                identifier = query.get('id', [''])[0]
+                if not re.fullmatch(r'[a-f0-9]{32}', identifier):
+                    self.json(400, {'error': 'Invalid highlight request'})
+                    return
+                device = hashlib.sha256(self.bearer().encode()).hexdigest()
+                try:
+                    receipt = json.loads((self.server.state / 'highlight-ack.json').read_text())
+                    shown = (receipt.get('id') == identifier and receipt.get('device') == device
+                             and 0 <= time.time() - receipt['time'] < 120)
+                except (AttributeError, KeyError, TypeError, ValueError, OSError):
+                    shown = False
+                self.json(200, {'state': 'shown' if shown else 'pending'})
             elif endpoint == '/v1/files':
                 files = [{'name': f.name, 'size': f.stat().st_size} for f in self.server.shared.iterdir()
                          if not f.name.startswith('.') and f.is_file() and not f.is_symlink()]
@@ -277,7 +354,8 @@ class Handler(BaseHTTPRequestHandler):
             elif endpoint == '/v1/received-clipboard':
                 with self.server.clipboard_lock:
                     value = self.server.received_clipboard
-                self.json(200, {'clipboard': value})
+                    values = list(self.server.received_clipboards)
+                self.json(200, {'clipboard': value, 'clipboards': values})
             elif endpoint == '/v1/clipboard':
                 with self.server.clipboard_lock:
                     value = self.server.clipboard.read()
@@ -366,6 +444,7 @@ class Handler(BaseHTTPRequestHandler):
         if not self.authorized():
             return
         temporary = None
+        transfer_name = None
         try:
             endpoint, query = self.endpoint()
             if endpoint == '/v1/clipboard':
@@ -375,23 +454,38 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError('Invalid clipboard text')
                 with self.server.clipboard_lock:
                     self.server.clipboard.write(value)
-                    self.server.received_clipboard = {'id': secrets.token_hex(16), 'time': time.time(), 'text': value}
+                    # Foreground auto-sync and an explicit send can arrive together.
+                    # Coalesce only consecutive identical content, under the same lock;
+                    # preserve its ID/name and still restore the Mac pasteboard above.
+                    latest = self.server.received_clipboard
+                    if latest is None or latest['text'] != value:
+                        item = {'id': secrets.token_hex(16), 'time': time.time(), 'text': value}
+                        self.server.received_clipboard = item
+                        self.server.received_clipboards.insert(0, item)
+                        del self.server.received_clipboards[50:]
                 self.json(200, {'ok': True})
             elif endpoint == '/v1/file':
                 name = self.safe_name(query)
-                temporary = self.server.inbox / ('.incoming-' + secrets.token_hex(16))
+                transfer_name = name
+                temporary = self.server.downloads / ('.fileweave-incoming-' + secrets.token_hex(16))
                 with temporary.open('xb') as dest:
                     for data in self.body(MAX_FILE):
                         dest.write(data)
                     dest.flush()
                     os.fsync(dest.fileno())
                 # Hard-link atomically, never overwrite an existing received file (or a symlink).
-                target = self.server.inbox / name
+                while True:
+                    target = self.server.unique_download_target(name)
+                    try:
+                        os.link(temporary, target)
+                        break
+                    except FileExistsError:
+                        continue
                 try:
-                    os.link(temporary, target)
-                except FileExistsError:
-                    target = self.server.inbox / (secrets.token_hex(4) + '-' + name)
-                    os.link(temporary, target)
+                    self.server.record_transfer(target.name, target)
+                except OSError:
+                    # Once linked, a transfer is saved even if its optional history could not be recorded.
+                    pass
                 self.json(201, {'name': target.name, 'ok': True})
             elif endpoint == '/v1/highlight':
                 json.loads(b''.join(self.body(MAX_EVENT_BODY)))
@@ -403,7 +497,8 @@ class Handler(BaseHTTPRequestHandler):
                         os.chmod(temporary, 0o600)
                         json.dump(event, dest)
                     os.replace(temporary, self.server.state / 'highlight.json')
-                self.json(200, {'ok': True})
+                self.server.notify_parent(b"h")
+                self.json(200, {'ok': True, 'id': event['id']})
             elif endpoint == '/v1/notify':
                 value = json.loads(b''.join(self.body(MAX_EVENT_BODY)))
                 if not isinstance(value, dict) or value.get('type') != 'folder-update':
@@ -418,11 +513,74 @@ class Handler(BaseHTTPRequestHandler):
                 self.close_connection = True
                 self.json(404, {'error': 'Unknown endpoint'})
         except (ValueError, KeyError, OSError, UnicodeError):
+            if transfer_name is not None:
+                try:
+                    self.server.record_transfer(transfer_name, status='failed')
+                except OSError:
+                    pass
             self.close_connection = True
             self.json(400, {'error': 'Request failed or body exceeds limit'})
         finally:
             if temporary is not None:
                 temporary.unlink(missing_ok=True)
+
+    def do_PATCH(self):
+        if not self.authorized():
+            return
+        try:
+            endpoint, _ = self.endpoint()
+            if endpoint != '/v1/received-clipboard':
+                self.json(404, {'error': 'Unknown endpoint'})
+                return
+            value = json.loads(b''.join(self.body(MAX_EVENT_BODY)))
+            item_id, name = value['id'], value['name']
+            if not isinstance(item_id, str) or not re.fullmatch(r'[0-9a-f]{32}', item_id):
+                raise ValueError('Invalid clipboard id')
+            if not isinstance(name, str) or len(name.encode('utf-8')) > 240:
+                raise ValueError('Invalid clipboard name')
+            name = name.strip()
+            with self.server.clipboard_lock:
+                item = next((item for item in self.server.received_clipboards if item['id'] == item_id), None)
+                if item is None:
+                    self.json(404, {'error': 'Clipboard item unavailable'})
+                    return
+                if name:
+                    item['name'] = name
+                else:
+                    item.pop('name', None)
+                result = dict(item)
+            self.json(200, {'clipboard': result})
+        except (ValueError, KeyError, TypeError, UnicodeError):
+            self.close_connection = True
+            self.json(400, {'error': 'Invalid clipboard update'})
+
+    def do_DELETE(self):
+        if not self.authorized():
+            return
+        try:
+            endpoint, query = self.endpoint()
+            if endpoint != '/v1/received-clipboard':
+                self.json(404, {'error': 'Unknown endpoint'})
+                return
+            item_id = query.get('id', [None])[0]
+            if item_id is not None and not re.fullmatch(r'[0-9a-f]{32}', item_id):
+                raise ValueError('Invalid clipboard id')
+            with self.server.clipboard_lock:
+                before = len(self.server.received_clipboards)
+                if item_id is None:
+                    self.server.received_clipboards.clear()
+                else:
+                    self.server.received_clipboards[:] = [
+                        item for item in self.server.received_clipboards if item['id'] != item_id
+                    ]
+                self.server.received_clipboard = (
+                    self.server.received_clipboards[0] if self.server.received_clipboards else None
+                )
+                deleted = before - len(self.server.received_clipboards)
+            self.json(200, {'ok': True, 'deleted': deleted})
+        except (ValueError, UnicodeError):
+            self.close_connection = True
+            self.json(400, {'error': 'Invalid clipboard deletion'})
 
 
 def lan_ip():
@@ -449,21 +607,41 @@ def lan_ip():
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--state', type=Path, default=Path(__file__).parent / '.state')
+    parser.add_argument('--downloads', type=Path, default=Path.home() / 'Downloads')
     parser.add_argument('--port', type=int, default=8787)
+    parser.add_argument('--notify-parent', action='store_true', help=argparse.SUPPRESS)
     args = parser.parse_args()
-    bridge = Bridge(('0.0.0.0', args.port), args.state)
-    info = {'uri': bridge.pairing(lan_ip()), 'host': lan_ip(), 'port': bridge.server_port, 'pin': bridge.pin}
-    pairing = args.state / 'pairing.json'
-    pairing.write_text(json.dumps(info))
-    os.chmod(pairing, 0o600)
-    print(f'FileWeave Mac bridge running on HTTPS port {bridge.server_port}. Pairing is available in the menu bar.', flush=True)
-    def enrollment_events():
-        while True:
-            bridge.pairings.tick()
-            threading.Event().wait(1)
-    threading.Thread(target=enrollment_events, daemon=True).start()
+
+    def notify(event):
+        # Each byte is atomic across HTTP threads. State and credentials stay in the private directory.
+        try:
+            os.write(sys.stdout.fileno(), event)
+        except BrokenPipeError:
+            pass
+
+    bridge = Bridge(('0.0.0.0', args.port), args.state, downloads=args.downloads,
+                    notify_parent=notify if args.notify_parent else None)
+    host = lan_ip()
+    info = {'uri': bridge.pairing(host), 'host': host, 'port': bridge.server_port, 'pin': bridge.pin}
+    bridge.pairings._write(args.state / 'pairing.json', info)
+    print(f'FileWeave Mac bridge running on HTTPS port {bridge.server_port}. Pairing is available in the menu bar.',
+          file=sys.stderr if args.notify_parent else sys.stdout, flush=True)
+    bridge.notify_parent(b"r")
     try:
-        bridge.serve_forever()
+        with selectors.DefaultSelector() as selector:
+            selector.register(bridge, selectors.EVENT_READ)
+            if args.notify_parent:
+                selector.register(sys.stdin, selectors.EVENT_READ)
+            next_announcement = time.monotonic()
+            while True:
+                if next_announcement is not None and time.monotonic() >= next_announcement:
+                    delay = bridge.tailnet.announce(bridge.server_port, bridge.pin)
+                    next_announcement = None if delay is None else time.monotonic() + delay
+                timeout = None if next_announcement is None else max(0, next_announcement - time.monotonic())
+                for key, _ in selector.select(timeout):
+                    if key.fileobj is sys.stdin:
+                        return
+                    bridge.handle_request()
     finally:
         bridge.server_close()
 

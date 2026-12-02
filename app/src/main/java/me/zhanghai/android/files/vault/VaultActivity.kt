@@ -62,6 +62,9 @@ class VaultActivity : FeatureActivity() {
     private var renderEpoch = 0
     private var exportName: String? = null
     private var exportDestination: android.net.Uri? = null
+    private data class PendingExport(val name: String, val destination: android.net.Uri)
+    private val pendingExport: PendingExport?
+        get() = exportName?.let { name -> exportDestination?.let { PendingExport(name, it) } }
     private var pendingUri: android.net.Uri? = null
     private var pendingPath: java8.nio.file.Path? = null
     private val picker = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -69,7 +72,8 @@ class VaultActivity : FeatureActivity() {
     }
     private val exportPicker = registerForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
         exportDestination = uri
-        if (uri != null) render()
+        if (uri == null) exportName = null
+        render()
     }
     private val backup = registerForActivityResult(ActivityResultContracts.CreateDocument("application/zip")) { uri ->
         if (uri != null) work {
@@ -147,6 +151,7 @@ class VaultActivity : FeatureActivity() {
         val exists = File(root, "gocryptfs.conf").exists()
         val open = VaultSession.isOpen()
         val working = busy || biometricAttempt != null
+        val export = pendingExport
         if (!open) vaultEntries = null
         composeScreen {
             val actions = buildList {
@@ -167,7 +172,25 @@ class VaultActivity : FeatureActivity() {
             FeaturePage(stringResource(R.string.fw_vault_title), { finish() }, actions, working) {
                 if (working) {
                     item { EmptyContent(stringResource(R.string.fw_working), stringResource(R.string.fw_redesign_busy_hint), R.drawable.lock_icon_white_24dp) }
-                } else if (!open) {
+                }
+                if (!working && export != null) {
+                    item {
+                        ContentRow(
+                            stringResource(R.string.fw_vault_export_pending_name, export.name),
+                            stringResource(R.string.fw_vault_export_plaintext_hint),
+                            trailing = {
+                                TextButton(onClick = {
+                                    clearPendingExport()
+                                    render()
+                                }) { Text(stringResource(R.string.fw_vault_export_cancel)) }
+                            }
+                        )
+                    }
+                    if (open) item {
+                        PrimaryAction(stringResource(R.string.fw_vault_export_continue)) { exportPending(export) }
+                    }
+                }
+                if (!working && !open) {
                     item {
                         Column(Modifier.padding(horizontal = 24.dp).widthIn(max = 480.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
                             Text(stringResource(if (exists) R.string.fw_vault_locked else R.string.fw_vault_intro),
@@ -187,19 +210,27 @@ class VaultActivity : FeatureActivity() {
                                     passwordDraft = ""; confirmationDraft = ""
                                     unlockWithPassword(secret, !exists, VaultSession.generation())
                                 }
-                            }, modifier = Modifier.heightIn(min = 48.dp)) { Text(stringResource(if (exists) R.string.fw_unlock else R.string.fw_vault_create)) }
+                            }, modifier = Modifier.heightIn(min = 48.dp)) {
+                                Text(stringResource(when {
+                                    !exists -> R.string.fw_vault_create
+                                    export != null -> R.string.fw_vault_export_unlock_continue
+                                    else -> R.string.fw_unlock
+                                }))
+                            }
                             if (exists && biometricStore.isEnabled()) {
-                                TextButton(onClick = { unlockBiometric() }) { Text(stringResource(R.string.fw_vault_biometric_unlock)) }
+                                TextButton(onClick = { unlockBiometric() }) {
+                                    Text(stringResource(if (export == null) R.string.fw_vault_biometric_unlock
+                                        else R.string.fw_vault_export_biometric_continue))
+                                }
                                 Text(stringResource(R.string.fw_vault_biometric_explanation), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             }
                         }
                     }
-                } else {
+                } else if (!working) {
                     item { ContentRow(stringResource(R.string.fw_redesign_vault_unlocked), stringResource(R.string.fw_redesign_vault_lock_hint), icon = R.drawable.lock_icon_white_24dp,
                         trailing = { TextButton(onClick = { authEpoch++; cancelBiometric(); VaultSession.lock(); render() }) { Text(stringResource(R.string.fw_lock)) } }) }
                     item { PrimaryAction(stringResource(R.string.fw_vault_import)) { picker.launch(arrayOf("*/*")) } }
                     if (pendingUri != null || pendingPath != null) item { ContentRow(stringResource(R.string.fw_vault_import_pending), onClick = { importPending() }) }
-                    if (exportDestination != null && exportName != null) item { ContentRow(stringResource(R.string.fw_vault_export_pending), onClick = { exportPending() }) }
                     item { SectionTitle(stringResource(R.string.fw_redesign_vault_files)) }
                     when {
                         listFailed -> item { EmptyContent(stringResource(R.string.fw_operation_failed), stringResource(R.string.fw_vault_failure)) }
@@ -232,28 +263,49 @@ class VaultActivity : FeatureActivity() {
         }
     }
 
-    private fun exportPending() {
-        val destination = exportDestination ?: return
-        val name = exportName ?: return
-        work {
-            try {
-                contentResolver.openOutputStream(destination)?.use { VaultSession.export("/$name", it) }
-                    ?: throw IOException("Destination unavailable")
-            } catch (e: Exception) {
-                try { android.provider.DocumentsContract.deleteDocument(contentResolver, destination) } catch (_: Exception) { }
-                throw e
+    private fun clearPendingExport() {
+        exportName = null
+        exportDestination = null
+    }
+
+    private fun exportPending(export: PendingExport) {
+        if (!VaultSession.isOpen() || pendingExport != export) return
+        work { writeExport(export) }
+    }
+
+    private suspend fun writeExport(export: PendingExport): String {
+        val generation = withContext(Dispatchers.Main) {
+            if (pendingExport != export || !lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) ||
+                !VaultSession.isOpen()) {
+                null
+            } else {
+                // Claim the destination before writing so recreation cannot replay the export.
+                clearPendingExport()
+                VaultSession.generation()
             }
-            exportDestination = null; exportName = null
-            getString(R.string.fw_vault_export_done)
+        } ?: return ""
+        try {
+            contentResolver.openOutputStream(export.destination)?.use {
+                VaultSession.export("/" + export.name, it, generation)
+            }
+                ?: throw IOException("Destination unavailable")
+            return getString(R.string.fw_vault_export_done)
+        } catch (error: Exception) {
+            try {
+                android.provider.DocumentsContract.deleteDocument(contentResolver, export.destination)
+            } catch (_: Exception) { }
+            throw error
         }
     }
 
     private fun unlockWithPassword(password: ByteArray, create: Boolean, expected: Long) {
         if (busy) { password.fill(0); return }
+        val export = pendingExport.takeUnless { create }
         work {
             VaultSession.unlock(root, password, create, expected)
             if (!lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) { VaultSession.lock(); return@work "" }
-            getString(R.string.fw_vault_unlocked)
+            if (export != null) writeExport(export)
+            else getString(R.string.fw_vault_unlocked)
         }
     }
 
@@ -387,7 +439,14 @@ class VaultActivity : FeatureActivity() {
     private fun showEntryActions(entry: VaultEntry) {
         MaterialAlertDialogBuilder(this).setTitle(entry.name)
             .setMessage(getString(R.string.fw_vault_stored, entry.size))
-            .setPositiveButton(R.string.fw_vault_export) { _, _ -> exportName = entry.name; exportPicker.launch(entry.name) }
+            .setPositiveButton(R.string.fw_vault_export) { _, _ ->
+                if (pendingExport == null) {
+                    exportName = entry.name
+                    exportPicker.launch(entry.name)
+                } else {
+                    render()
+                }
+            }
             .setNegativeButton(android.R.string.cancel, null)
             .setNeutralButton(R.string.fw_vault_delete) { _, _ ->
                 MaterialAlertDialogBuilder(this).setTitle(R.string.fw_vault_delete)

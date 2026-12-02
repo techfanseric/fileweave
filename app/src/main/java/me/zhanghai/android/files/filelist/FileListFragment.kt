@@ -7,6 +7,7 @@ package me.zhanghai.android.files.filelist
 
 import android.app.Activity
 import android.content.ClipData
+import android.content.ComponentName
 import android.content.Context
 import me.zhanghai.android.files.ui.ActionPanel
 import me.zhanghai.android.files.ui.ViewOptionsDialog
@@ -56,6 +57,8 @@ import java8.nio.file.Path
 import java8.nio.file.Paths
 import kotlinx.parcelize.Parcelize
 import me.zhanghai.android.files.R
+import me.zhanghai.android.files.bridge.SendFileActivity
+import me.zhanghai.android.files.bridge.ShareToMacActivity
 import me.zhanghai.android.files.app.application
 import me.zhanghai.android.files.app.clipboardManager
 import me.zhanghai.android.files.compat.checkSelfPermissionCompat
@@ -127,6 +130,8 @@ import me.zhanghai.android.files.util.isOrientationLandscape
 import me.zhanghai.android.files.util.putArgs
 import me.zhanghai.android.files.util.setOnEditorConfirmActionListener
 import me.zhanghai.android.files.util.showToast
+import me.zhanghai.android.files.util.fileReadFailure
+import me.zhanghai.android.files.util.showFileReadDetails
 import me.zhanghai.android.files.util.startActivitySafe
 import me.zhanghai.android.files.util.supportsExternalStorageManager
 import me.zhanghai.android.files.util.takeIfNotEmpty
@@ -240,6 +245,14 @@ class FileListFragment : Fragment(), BreadcrumbLayout.Listener, FileListAdapter.
                 bottom = contentLayoutInitialPaddingBottom +
                     binding.appBarLayout.totalScrollRange + verticalOffset
             )
+        }
+        if (resources.configuration.screenWidthDp >= 600) {
+            // On expanded layouts the Compose navigation rail and this legacy app bar are one
+            // stable app frame. The rail is outside this fragment, so testing only the legacy
+            // persistent drawer misses foldables using the new rail. Keep both surfaces on the
+            // base color while the right-hand list scrolls; compact layouts retain lift-on-scroll.
+            binding.appBarLayout.isLiftOnScroll = false
+            binding.appBarLayout.isLifted = false
         }
         binding.appBarLayout.syncBackgroundColorTo(binding.overlayToolbar)
         binding.breadcrumbLayout.setListener(this)
@@ -379,18 +392,28 @@ class FileListFragment : Fragment(), BreadcrumbLayout.Listener, FileListAdapter.
                         }
                     }
             }
-            if (path == null) {
-                path = Settings.FILE_LIST_DEFAULT_DIRECTORY.valueCompat
+            val startup = RecentFilesSettings.startup()
+            if (path == null && startsAtHome && startup == RecentFilesSettings.Startup.LAST) {
+                path = RecentFilesSettings.lastFolder()
             }
+            if (path == null) path = Settings.FILE_LIST_DEFAULT_DIRECTORY.valueCompat
             viewModel.resetTo(path)
-            viewModel.isRecentFiles = startsAtHome
+            viewModel.isRecentFiles = startsAtHome && startup == RecentFilesSettings.Startup.RECENT
             if (pickOptions != null) {
                 viewModel.pickOptions = pickOptions
             }
         }
         childFragmentManager.setFragmentResultListener(
             RecentFilesSettingsDialogFragment.RESULT_KEY, viewLifecycleOwner
-        ) { _, _ -> if (viewModel.isRecentFiles) refresh() }
+        ) { _, _ ->
+            if (viewModel.isRecentFiles) {
+                updateRecentScopeTitle()
+                refresh()
+            }
+        }
+        binding.root.findViewById<View>(R.id.recentFilesTitle).setOnClickListener {
+            configureRecentFiles()
+        }
         viewModel.recentFilesLiveData.observe(viewLifecycleOwner) { onRecentFilesChanged(it) }
         viewModel.currentPathLiveData.observe(viewLifecycleOwner) { onCurrentPathChanged(it) }
         setUpQuickFilters()
@@ -427,6 +450,10 @@ class FileListFragment : Fragment(), BreadcrumbLayout.Listener, FileListAdapter.
         viewModel.pasteStateLiveData.observe(viewLifecycleOwner) { onPasteStateChanged(it) }
         Settings.FILE_LIST_SHOW_DETAILS.observe(viewLifecycleOwner) {
             adapter.showDetails = it
+            updateViewSortMenuItems()
+        }
+        Settings.FILE_LIST_FORCE_SINGLE_COLUMN.observe(viewLifecycleOwner) {
+            updateSpanCount()
             updateViewSortMenuItems()
         }
         Settings.FILE_NAME_ELLIPSIZE.observe(viewLifecycleOwner) { onFileNameEllipsizeChanged(it) }
@@ -627,8 +654,22 @@ class FileListFragment : Fragment(), BreadcrumbLayout.Listener, FileListAdapter.
                 viewModel.viewType = FileViewType.COMPACT
                 true
             }
+            R.id.action_view_extra_compact -> {
+                viewModel.viewType = FileViewType.EXTRA_COMPACT
+                true
+            }
+            R.id.action_view_dense -> {
+                viewModel.viewType = FileViewType.DENSE
+                true
+            }
             R.id.action_view_preview -> {
                 viewModel.viewType = FileViewType.PREVIEW
+                true
+            }
+            R.id.action_force_single_column -> {
+                Settings.FILE_LIST_FORCE_SINGLE_COLUMN.putValue(
+                    !Settings.FILE_LIST_FORCE_SINGLE_COLUMN.valueCompat
+                )
                 true
             }
             R.id.action_show_details -> {
@@ -776,6 +817,9 @@ class FileListFragment : Fragment(), BreadcrumbLayout.Listener, FileListAdapter.
     }
 
     private fun onCurrentPathChanged(path: Path) {
+        if (startsAtHome && !viewModel.isRecentFiles && path.isLinuxPath) {
+            RecentFilesSettings.rememberFolder(path)
+        }
         ActionPanel.dismiss(requireContext())
         preview.clear()
         updateOverlayToolbar()
@@ -894,30 +938,63 @@ class FileListFragment : Fragment(), BreadcrumbLayout.Listener, FileListAdapter.
             !viewModel.recentFilesLoadingMore && (hasFiles || isSearching)
         updateRecentFooter()
         binding.progress.fadeToVisibilityUnsafe(stateful is Loading && !(hasFiles || isSearching))
-        binding.errorText.fadeToVisibilityUnsafe(stateful is Failure && !hasFiles)
+        binding.errorText.fadeToVisibilityUnsafe(false)
         val throwable = (stateful as? Failure)?.throwable
-        if (throwable != null) {
-            throwable.printStackTrace()
-            val error = throwable.toString()
-            if (hasFiles) {
-                showToast(error)
-            } else {
-                binding.errorText.text = error
-            }
+        if (throwable != null && hasFiles && !viewModel.recentFilesLoadMoreFailed) {
+            com.google.android.material.snackbar.Snackbar
+                .make(binding.root, fileReadFailure(throwable), com.google.android.material.snackbar.Snackbar.LENGTH_LONG)
+                .setAction(R.string.retry) { refresh() }
+                .show()
         }
         FileEmptyStateBinding.bind(binding.emptyView).apply {
+            val recent = viewModel.isRecentFiles
+            val accessNeeded = recent && !hasRecentStorageAccess()
+            val scoped = recent && RecentFilesSettings.read().mode != RecentFileRules.Mode.ALL
             stateTitle.setText(when {
+                accessNeeded -> R.string.error
+                throwable != null -> R.string.fw_operation_failed
                 isSearching -> R.string.fw_search_no_results
-                viewModel.isRecentFiles -> R.string.fw_recent_empty
+                recent -> R.string.fw_recent_empty
                 else -> R.string.file_list_empty
             })
             stateHint.setText(when {
+                accessNeeded -> R.string.fw_file_access_needed
+                throwable != null -> fileReadFailure(throwable)
                 isSearching -> R.string.fw_search_no_results_hint
-                viewModel.isRecentFiles -> R.string.fw_recent_empty_hint
+                scoped -> R.string.fw_recent_empty_scoped_hint
+                recent -> R.string.fw_recent_empty_index_hint
                 else -> R.string.fw_directory_empty_hint
             })
+            if (!hasFiles && (stateful is Success || stateful is Failure)) {
+                when {
+                    accessNeeded -> {
+                        statePrimaryAction.setStateAction(R.string.fw_file_access_grant) { ensureStorageAccess() }
+                        stateSecondaryAction.setStateAction(null)
+                    }
+                    throwable != null -> {
+                        statePrimaryAction.setStateAction(R.string.retry) { refresh() }
+                        stateSecondaryAction.setStateAction(R.string.fw_file_read_info) {
+                            requireContext().showFileReadDetails(throwable)
+                        }
+                    }
+                    isSearching -> {
+                        statePrimaryAction.setStateAction(R.string.fw_recent_clear_filters) { collapseSearchView() }
+                        stateSecondaryAction.setStateAction(
+                            if (recent) R.string.fw_recent_open_downloads else null, ::openRecentDownloads
+                        )
+                    }
+                    recent -> {
+                        statePrimaryAction.setStateAction(R.string.fw_recent_open_downloads, ::openRecentDownloads)
+                        stateSecondaryAction.setStateAction(R.string.fw_recent_scope_manage) { configureRecentFiles() }
+                    }
+                    else -> {
+                        statePrimaryAction.setStateAction(null)
+                        stateSecondaryAction.setStateAction(null)
+                    }
+                }
+            }
         }
-        binding.emptyView.fadeToVisibilityUnsafe(stateful is Success && !hasFiles)
+        binding.emptyView.fadeToVisibilityUnsafe(!hasFiles && (stateful is Success || stateful is Failure))
         if (files != null) {
             updateAdapterFileList()
         } else {
@@ -927,6 +1004,24 @@ class FileListFragment : Fragment(), BreadcrumbLayout.Listener, FileListAdapter.
         if (stateful is Success) {
             if (!viewModel.isRecentFiles) viewModel.pendingState?.let { layoutManager.onRestoreInstanceState(it) }
         }
+        updateSelectAllMenuItem()
+        if (viewModel.isRecentFiles && viewModel.selectedFiles.isNotEmpty()) updateOverlayToolbar()
+    }
+
+    private fun TextView.setStateAction(label: Int?, action: (() -> Unit)? = null) {
+        isVisible = label != null
+        if (label != null) setText(label)
+        setOnClickListener(action?.let { run -> View.OnClickListener { run() } })
+    }
+
+    private fun hasRecentStorageAccess(): Boolean =
+        if (Environment::class.supportsExternalStorageManager()) Environment.isExternalStorageManager()
+        else checkSelfPermission(android.Manifest.permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
+
+    private fun openRecentDownloads() {
+        @Suppress("DEPRECATION")
+        val downloads = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+        navigateToRoot(Paths.get(downloads.path))
     }
 
     private fun updateRecentFooter() {
@@ -983,7 +1078,8 @@ class FileListFragment : Fragment(), BreadcrumbLayout.Listener, FileListAdapter.
         }
         val configuration = resources.configuration
         val spanCount = FileListLayout.spanCount(
-            viewModel.viewType, width / resources.displayMetrics.density, configuration.fontScale
+            viewModel.viewType, width / resources.displayMetrics.density, configuration.fontScale,
+            Settings.FILE_LIST_FORCE_SINGLE_COLUMN.valueCompat
         )
         if (layoutManager.spanCount == spanCount) {
             return
@@ -1026,8 +1122,15 @@ class FileListFragment : Fragment(), BreadcrumbLayout.Listener, FileListAdapter.
             FileViewType.GRID -> menuBinding.viewGridItem
             FileViewType.COMPACT -> menuBinding.menu.findItem(R.id.action_view_compact)
             FileViewType.PREVIEW -> menuBinding.menu.findItem(R.id.action_view_preview)
+            FileViewType.EXTRA_COMPACT ->
+                menuBinding.menu.findItem(R.id.action_view_extra_compact)
+            FileViewType.DENSE -> menuBinding.menu.findItem(R.id.action_view_dense)
         }
         checkedViewTypeItem.isChecked = true
+        menuBinding.menu.findItem(R.id.action_force_single_column).apply {
+            isChecked = Settings.FILE_LIST_FORCE_SINGLE_COLUMN.valueCompat
+            isEnabled = viewType != FileViewType.GRID && viewType != FileViewType.PREVIEW
+        }
         menuBinding.menu.findItem(R.id.action_show_details).apply {
             isChecked = Settings.FILE_LIST_SHOW_DETAILS.valueCompat
             isEnabled = viewType != FileViewType.GRID
@@ -1176,6 +1279,18 @@ class FileListFragment : Fragment(), BreadcrumbLayout.Listener, FileListAdapter.
         }
         val pickOptions = viewModel.pickOptions
         menuBinding.selectAllItem.isVisible = pickOptions == null || pickOptions.allowMultiple
+        updateSelectAllTitle(menuBinding.selectAllItem)
+    }
+
+    private fun updateSelectAllTitle(item: MenuItem) {
+        if (!viewModel.isRecentFiles) {
+            item.setTitle(R.string.select_all)
+            item.isEnabled = true
+            return
+        }
+        val count = adapter.itemCount
+        item.title = resources.getQuantityString(R.plurals.fw_recent_select_loaded, count, count)
+        item.isEnabled = count > 0
     }
 
     private fun pickFiles(files: FileItemSet) {
@@ -1242,9 +1357,11 @@ class FileListFragment : Fragment(), BreadcrumbLayout.Listener, FileListAdapter.
             overlayActionMode.title = getString(R.string.file_list_select_title_format, files.size)
             overlayActionMode.setMenuResource(R.menu.file_list_select)
             val menu = overlayActionMode.menu
+            updateSelectAllTitle(menu.findItem(R.id.action_select_all))
             val isAnyFileReadOnly = files.any { it.path.fileSystem.isReadOnly }
             menu.findItem(R.id.action_cut).isVisible = !isAnyFileReadOnly
             menu.findItem(R.id.action_fw_send_mac).isVisible = files.none { it.path.isArchivePath }
+            menu.findItem(R.id.action_fw_upload_mac).isVisible = files.all { it.attributes.isRegularFile }
             val areAllFilesArchivePaths = files.all { it.path.isArchivePath }
             menu.findItem(R.id.action_copy)
                 .setIcon(
@@ -1325,7 +1442,13 @@ class FileListFragment : Fragment(), BreadcrumbLayout.Listener, FileListAdapter.
                 true
             }
             R.id.action_fw_send_mac -> {
-                startActivity(Intent(requireContext(), me.zhanghai.android.files.bridge.SendFileActivity::class.java).apply { extraPathList = viewModel.selectedFiles.map { it.path } })
+                startActivity(Intent(requireContext(), SendFileActivity::class.java).apply {
+                    extraPathList = viewModel.selectedFiles.map { it.path }
+                })
+                true
+            }
+            R.id.action_fw_upload_mac -> {
+                uploadToMac(viewModel.selectedFiles.map { it.path })
                 true
             }
             R.id.action_lan_share -> {
@@ -1676,6 +1799,15 @@ class FileListFragment : Fragment(), BreadcrumbLayout.Listener, FileListAdapter.
         startActivity(Intent(requireContext(), me.zhanghai.android.files.bridge.BridgeActivity::class.java).apply { extraPath = file.path })
     }
 
+    override fun uploadToMac(file: FileItem) = uploadToMac(listOf(file.path))
+
+    private fun uploadToMac(paths: List<Path>) {
+        startActivity(Intent(requireContext(), SendFileActivity::class.java).apply {
+            putExtra(SendFileActivity.EXTRA_UPLOAD, true)
+            extraPathList = paths
+        })
+    }
+
     override fun openFileWith(file: FileItem) {
         openFileWithIntent(file, true)
     }
@@ -1702,6 +1834,13 @@ class FileListFragment : Fragment(), BreadcrumbLayout.Listener, FileListAdapter.
         if (!withChooser && mimeType.type == "video" && !path.isArchivePath) {
             startActivitySafe(Intent(requireContext(), me.zhanghai.android.files.viewer.video.VideoViewerActivity::class.java)
                 .setType(mimeType.value).apply { extraPath = path })
+            return
+        }
+        if (!withChooser && mimeType.isImage && !path.isArchivePath) {
+            startActivitySafe(Intent(requireContext(), ImageViewerActivity::class.java).apply {
+                extraPath = path
+                maybeAddImageViewerActivityExtras(this, path, mimeType)
+            })
             return
         }
         if (path.isArchivePath) {
@@ -1731,6 +1870,11 @@ class FileListFragment : Fragment(), BreadcrumbLayout.Listener, FileListAdapter.
 
     private fun maybeAddImageViewerActivityExtras(intent: Intent, path: Path, mimeType: MimeType) {
         if (!mimeType.isImage) {
+            return
+        }
+        if (viewModel.isRecentFiles || viewModel.searchState.isSearching) {
+            // Recent/search results can span directories and omit neighbouring photos.
+            ImageViewerActivity.putExtras(intent, listOf(path), 0, loadSiblings = true)
             return
         }
         var paths = mutableListOf<Path>()
@@ -1808,6 +1952,8 @@ class FileListFragment : Fragment(), BreadcrumbLayout.Listener, FileListAdapter.
         val uris = paths.map { it.fileProviderUri }
         val intent = uris.createSendStreamIntent(mimeTypes)
             .withChooser()
+            .putExtra(Intent.EXTRA_EXCLUDE_COMPONENTS,
+                arrayOf(ComponentName(requireContext(), ShareToMacActivity::class.java)))
         startActivitySafe(intent)
     }
 
@@ -1928,6 +2074,7 @@ class FileListFragment : Fragment(), BreadcrumbLayout.Listener, FileListAdapter.
         updateRecentFooter()
         binding.toolbar.title = null
         binding.root.findViewById<View>(R.id.recentFilesTitle).isVisible = recent
+        if (recent) updateRecentScopeTitle()
         binding.speedDialView.isVisible = !recent
         if (recent) binding.speedDialView.close()
         preview.clear()
@@ -1936,6 +2083,20 @@ class FileListFragment : Fragment(), BreadcrumbLayout.Listener, FileListAdapter.
         // onCurrentPathChanged updates the destination toolbar once that path is available.
         if (viewModel.currentPathLiveData.value != null) updateBottomToolbar()
         requireActivity().invalidateOptionsMenu()
+    }
+
+    private fun updateRecentScopeTitle() {
+        val scope = RecentFilesSettings.read()
+        val count = scope.roots.size
+        val label = when (scope.mode) {
+            RecentFileRules.Mode.ALL -> null
+            RecentFileRules.Mode.ONLY ->
+                resources.getQuantityString(R.plurals.fw_recent_scope_include_count, count, count)
+            RecentFileRules.Mode.EXCLUDE ->
+                resources.getQuantityString(R.plurals.fw_recent_scope_exclude_count, count, count)
+        }
+        binding.root.findViewById<TextView>(R.id.recentFilesTitle).text =
+            if (label == null) getString(R.string.fw_recent_files) else getString(R.string.fw_recent_scoped_title, label)
     }
 
     override fun observeCurrentPath(owner: LifecycleOwner, observer: (Path) -> Unit) {

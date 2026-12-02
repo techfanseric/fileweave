@@ -29,7 +29,7 @@
     <string name="fw_operation_failed">Operation failed</string>
     <string name="fw_vault_store_action">Encrypt into vault</string>
     <string name="fw_bridge_title">File sharing</string>
-    <string name="fw_bridge_send_action">Share to Mac</string>
+    <string name="fw_bridge_send_action">View on Mac</string>
     <string name="fw_bridge_trust">Pair with %1$s?</string>
     <string name="fw_bridge_ready">Connecting automatically…</string>
     <string name="fw_bridge_send_clipboard">Send phone clipboard to Mac</string>
@@ -45,7 +45,7 @@
     <string name="fw_bridge_download">Save to phone</string>
     <string name="fw_bridge_connected">Connected to %1$s</string>
     <string name="fw_bridge_failure">The operation did not complete. Your connection will recover automatically; retry the file operation once connected.</string>
-    <string name="fw_bridge_sent">File sent to the Mac inbox.</string>
+    <string name="fw_bridge_sent">File saved to Downloads on the Mac.</string>
     <string name="fw_bridge_downloaded">File saved.</string>
     <string name="fw_bridge_clipboard_sent">Text copied to the Mac clipboard.</string>
     <string name="fw_vault_restore">Restore encrypted backup</string>
@@ -54,7 +54,7 @@
     <string name="fw_vault_export">Export plaintext copy</string>
     <string name="fw_vault_export_pending">Export selected file to chosen location</string>
     <string name="fw_vault_export_done">Plaintext copy exported. This copy is not protected by the vault.</string>
-    <string name="fw_bridge_discovering">Looking for your Mac automatically… Keep both devices on the same local network.</string>
+    <string name="fw_bridge_discovering">Looking for your Mac… Connect both devices to the same Wi-Fi or Tailscale network.</string>
     <string name="fw_bridge_wait_approval">Pair with %1$s\n\n%2$s\n\nCompare this code on your Mac, then allow pairing there. No access is granted before approval. Expires in 2 minutes.</string>
     <string name="fw_bridge_discovery_failed">Local discovery is unavailable. Check Wi-Fi and local network access; discovery will retry automatically.</string>
     <string name="fw_bridge_auto_wait">Waiting for the paired Mac. Discovery will reconnect it when available.</string>
@@ -84,8 +84,11 @@
     <string name="fw_folder_bridge_error_start">Failed to start: %1$s</string>
     <string name="fw_folder_bridge_error_start_unknown">Failed to start.</string>
     <string name="fw_folder_bridge_notification_running">Serving on port %1$d</string>
+    <string name="fw_folder_bridge_notification_running_compact">Port %1$d</string>
     <string name="fw_folder_bridge_notification_files">· %1$d files</string>
     <string name="fw_folder_bridge_notification_nsd_failed">· discovery unavailable</string>
+    <string name="fw_folder_bridge_notification_starting">File sharing starting…</string>
+    <string name="fw_folder_bridge_notification_stopped">File sharing off</string>
     <string name="fw_navigation_mac_clipboard">Mac clipboard</string>
     <string name="fw_navigation_mac_shared">File sharing</string>
     <string name="fw_bridge_connection_title">Mac connection</string>
@@ -93,11 +96,34 @@
     <string name="fw_bridge_connection_pairing">Pairing with Mac…</string>
     <string name="fw_bridge_connection_retrying">Reconnecting…</string>
     <string name="fw_bridge_connection_finding">Looking for your Mac…</string>
-    <string name="notification_channel_bridge_connection_name">Mac link</string>
-    <string name="notification_channel_bridge_connection_description">Shows the connection and folder-sharing status with the paired Mac, with controls</string>
+    <string name="fw_notification_lan_active">LAN sharing on</string>
+    <string name="fw_notification_lan_starting">LAN share starting…</string>
+    <string name="fw_notification_discovery_off">discovery off</string>
+    <string name="fw_notification_stop_lan">Stop LAN share</string>
+    <string name="fw_notification_stop_all">Stop all</string>
+    <plurals name="fw_notification_file_count">
+        <item quantity="one">%d file</item>
+        <item quantity="other">%d files</item>
+    </plurals>
+    <string name="fw_bridge_notification_named_title">%1$s · %2$s</string>
+    <string name="fw_bridge_notification_state_connected">Connected</string>
+    <string name="fw_bridge_notification_state_pairing">Pairing</string>
+    <string name="fw_bridge_notification_state_reconnecting">Reconnecting</string>
+    <string name="fw_bridge_notification_state_finding">Looking for a Mac</string>
+    <string name="notification_channel_bridge_connection_name">Connection and sharing</string>
+    <string name="notification_channel_bridge_connection_description">Shows the Mac connection, shared files and local network sharing status.</string>
     <string name="fw_clipboard_title">Mac clipboard</string>
     <string name="fw_clipboard_not_connected">Not connected to a Mac yet; sharing becomes available automatically once connected.</string>
     <string name="fw_clipboard_mac_preview">Current Mac clipboard:</string>
     <string name="fw_clipboard_refresh">Refresh Mac clipboard</string>
     <string name="fw_clipboard_copied">Copied to this device</string>
+    <string name="fw_background_connections_title">Background connections</string>
+    <string name="fw_background_idle_title">Stop when not connected</string>
+    <string name="fw_background_idle_summary">Stop pauses discovery, sync and phone sharing and releases their wake locks. Returning to the app resumes the Mac connection and your configured shares. The timer restarts after disconnection; connected sessions and active browser transfers keep running. Existing browser share links end on Stop and must be shared again.</string>
+    <string-array name="fw_background_idle_entries">
+        <item>30 minutes</item><item>1 hour</item><item>2 hours</item><item>4 hours</item><item>8 hours</item><item>24 hours</item><item>Never</item>
+    </string-array>
+    <string-array name="fw_background_idle_values" translatable="false">
+        <item>30</item><item>60</item><item>120</item><item>240</item><item>480</item><item>1440</item><item>0</item>
+    </string-array>
 </resources>

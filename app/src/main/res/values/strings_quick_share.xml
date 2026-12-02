@@ -1,9 +1,11 @@
 <resources>
+    <string name="fw_clipboard_write_failed">Couldn’t copy text to the phone clipboard.</string>
     <string name="fw_share_to_mac">Send to Mac</string>
     <string name="fw_share_sending">Sending to Mac…</string>
     <string name="fw_send_clipboard_quick">Clipboard to Mac</string>
     <string name="fw_server_configure">Connection settings</string>
     <string name="fw_transcripts">Transcripts</string>
+    <string name="fw_audio_read_transcript">Read transcript</string>
     <string name="fw_transcripts_empty">Transcripts from your paired Mac are saved here for offline reading.</string>
     <string name="fw_screen_captures">Screenshots &amp; recordings</string>
     <string name="fw_recordings_browse">Browse recordings</string>

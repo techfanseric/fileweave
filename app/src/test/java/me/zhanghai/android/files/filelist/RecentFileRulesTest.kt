@@ -64,4 +64,17 @@ class RecentFileRulesTest {
         assertFalse(RecentFileRules(RecentFileRules.Mode.EXCLUDE, listOf("/storage/Download"))
             .includes("/storage/DCIM/../Download/a"))
     }
+    @Test
+    fun hidesGeneratedArtifactsButKeepsUserFilesWithinTheRecentScope() {
+        val rules = RecentFileRules(RecentFileRules.Mode.ONLY, listOf("/storage/emulated/0"))
+        val root = "/storage/emulated/0"
+        for (path in listOf("Honor/CloudDrive/.thumbnail/category/preview.jpg", "Download/2b3f.CACHE",
+                            "Download/video.mp4.crdownload", "Pictures/Thumbs.db", "Download/archive.PART")) {
+            assertFalse(path, rules.includes("$root/$path"))
+        }
+        for (path in listOf("Pictures/Photo.jpg", "Download/complete.cache.zip", "Cache/notes.md",
+                            "Reports/session.log", "Download/archive.part01.rar")) {
+            assertTrue(path, rules.includes("$root/$path"))
+        }
+    }
 }

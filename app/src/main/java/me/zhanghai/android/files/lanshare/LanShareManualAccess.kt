@@ -12,6 +12,10 @@ class LanShareManualAccess(
     private var attempts = 0
     init { require(code.matches(Regex("[0-9]{6}"))) }
 
+    /** The short path used for links shown to people. */
+    @Synchronized
+    fun accessPath(): String = "/$code/"
+
     /** Serializes renewal with all GET/POST attempts, including requests still reading a body. */
     @Synchronized
     fun renew(newCode: String) {
@@ -29,7 +33,8 @@ class LanShareManualAccess(
             attempts = 0
         }
         if (attempts >= 5) return Result.THROTTLED
-        ++attempts // Malformed and missing values consume the same global budget.
-        return if (candidate == code) Result.GRANTED else Result.INVALID
+        if (candidate == code) return Result.GRANTED
+        ++attempts // All failed guesses share the same budget across forms and file URLs.
+        return Result.INVALID
     }
 }

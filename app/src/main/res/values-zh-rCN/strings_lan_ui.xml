@@ -1,4 +1,7 @@
 <resources>
+    <string name="fw_lan_stop_this_share">停止本次分享</string>
+    <string name="fw_lan_preparing_replacement">正在准备新分享…</string>
+    <string name="fw_lan_manual_code">手动输入访问码 · %1$s</string>
     <string name="fw_lan_running">正在共享</string>
     <string name="fw_lan_review_heading">确认收到的内容</string>
     <string name="fw_lan_session_note">同一局域网 · 停止共享后失效</string>

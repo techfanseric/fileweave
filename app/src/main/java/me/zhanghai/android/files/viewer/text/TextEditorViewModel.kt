@@ -35,6 +35,8 @@ import me.zhanghai.android.files.util.toLoading
 import java.io.IOException
 import java.nio.charset.StandardCharsets
 
+internal class TextEditorSizeLimitException(bytes: Long) : IOException("File size " + bytes + " is too large")
+
 class TextEditorViewModel(file: Path) : ViewModel() {
     private val _file = MutableStateFlow(file)
     val file = _file.asStateFlow()
@@ -78,7 +80,7 @@ class TextEditorViewModel(file: Path) : ViewModel() {
             val bytes = runInterruptible(Dispatchers.IO) {
                 val size = file.size()
                 if (size > MAX_FILE_SIZE) {
-                    throw IOException("File size $size is too large")
+                    throw TextEditorSizeLimitException(size)
                 }
                 file.readAllBytes()
             }

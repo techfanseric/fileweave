@@ -15,4 +15,14 @@
         android:maxWidth="280dp" android:layout_marginTop="8dp" android:gravity="center"
         android:textAppearance="?textAppearanceListItemSecondary" android:textColor="?android:textColorSecondary"
         android:text="@string/fw_search_no_results_hint" />
+    <com.google.android.material.button.MaterialButton
+        android:id="@+id/statePrimaryAction"
+        style="@style/Widget.MaterialComponents.Button.TextButton"
+        android:layout_width="wrap_content" android:layout_height="wrap_content"
+        android:minHeight="48dp" android:layout_marginTop="8dp" android:visibility="gone" />
+    <com.google.android.material.button.MaterialButton
+        android:id="@+id/stateSecondaryAction"
+        style="@style/Widget.MaterialComponents.Button.TextButton"
+        android:layout_width="wrap_content" android:layout_height="wrap_content"
+        android:minHeight="48dp" android:visibility="gone" />
 </LinearLayout>

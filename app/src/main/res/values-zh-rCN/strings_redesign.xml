@@ -7,7 +7,7 @@
     <string name="fw_redesign_tools">工具</string>
     <string name="fw_redesign_nearby">你的设备</string>
     <string name="fw_redesign_mac">Mac 连接</string>
-    <string name="fw_redesign_device_hint">在 Mac 上打开 FileWeave，并将两台设备连接到同一网络。</string>
+    <string name="fw_redesign_device_hint">在 Mac 上打开 FileWeave，将两台设备连到同一 Wi-Fi 或同一 Tailscale 网络。</string>
     <string name="fw_redesign_sharing">与设备共享</string>
     <string name="fw_redesign_transfer_empty">暂无传输</string>
     <string name="fw_redesign_transfer_hint">与 Mac 交换文件或剪贴板后，完成记录会显示在这里。</string>

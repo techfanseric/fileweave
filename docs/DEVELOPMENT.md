@@ -92,6 +92,8 @@ Mac 本机首次发布 Bonjour 可能需要允许系统局域网访问；可查�
 
 当前开发版本 `0.4.0-dev`，versionCode 45。Android 新增 `folderbridge` 包（自建 TLS HTTP 内核 + SAF 后端 + AndroidKeyStore/CSR + NSD + specialUse 前台服务），上游文件仅增量（Manifest、NavigationItems、NotificationIds、自有 strings）。Mac 端 `mac/` 重组为 SwiftPM 包（`FileWeaveMacKit` / `FileWeaveMenuBar` / `FileWeaveMacDebug` / 测试），`run.sh` 一键运行不变，`build.sh`/`install.sh` 组装并安装 .app；`bridge.py`、`pairing.py` 与 Python 测试原地保留。
 
+2026-12-02 以 `v0.4.0-dev` 预发布。`build.sh` 现在把 `bridge.py`、`pairing.py`、`tailnet_discovery.py` 与 `finder_dav.py` 一并放入应用包的 `BridgeRuntime/`，访达挂载由 `FinderMount` 启动包内 `finder_dav.py` 并调用系统 `mount_webdav`；`install.sh` 会一并停止旧的 `finder_dav.py` 进程。开发版 `run.sh` 从仓库目录读取同一组脚本。
+
 Mac 端新增命令：
 
 ```sh

@@ -1,5 +1,6 @@
 import Foundation
 import CryptoKit
+import Network
 
 // MARK: - 数据源契约
 
@@ -35,6 +36,7 @@ public protocol RecordingSource {
 
     /// 最轻量的连通性探测（GET /v1/status），重连判定用
     func uploadTranscript(path: String, text: String) throws
+    func uploadTranscript(path: String, text: String, audioSHA256: String?) throws
     func probe() -> Bool
     func scan() throws -> SourceSnapshot
     /// 移入回收站，返回它在回收站里的新路径
@@ -46,6 +48,9 @@ public protocol RecordingSource {
 }
 
 public extension RecordingSource {
+    func uploadTranscript(path: String, text: String, audioSHA256: String?) throws {
+        try uploadTranscript(path: path, text: text)
+    }
     var storageIdentity: String { identity }
     func storageCapacity() throws -> PhoneStorageCapacity? { nil }
     func uploadTranscript(path: String, text: String) throws {
@@ -255,7 +260,7 @@ public enum FolderLinkDiagnosis: Equatable, Sendable {
         case .notPaired:
             return L("还没和手机配对：在手机 FileWeave 里与这台 Mac 配对，并打开共享文件夹")
         case .phoneOffline:
-            return L("手机不在线：确认手机 FileWeave 在运行、共享文件夹开着，且和这台 Mac 连的是同一个 Wi-Fi")
+            return L("手机未连接。请打开手机 FileWeave 和文件夹共享，并确认两端在同一局域网内或已用同一账号连接 Tailscale。")
         case .pairingMismatch:
             return L("发现了手机，但共享密钥已更换（手机重装或重新配对过）：手机 FileWeave 开着时会自动重新配对，稍等片刻；一直不恢复就在手机上重开共享文件夹")
         case .unreachable:
@@ -296,6 +301,10 @@ public final class FileWeaveFolderSource: RecordingSource, @unchecked Sendable {
     public var detail: String { "FileWeave \(host):\(port)" }
     public var identity: String { deviceName }
     public var storageIdentity: String { fp }
+    var cliPrefix: String {
+        guard let device = PairedDeviceStore.shared.devices().first(where: { $0.token == token && $0.folderFp?.lowercased() == fp }) else { return "fileweave" }
+        return "fileweave --device '" + device.id.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
 
     private let session: URLSession
 
@@ -328,8 +337,12 @@ public final class FileWeaveFolderSource: RecordingSource, @unchecked Sendable {
         let files: Int?
         let root: String?
         let storage: PhoneStorageCapacity?
+        let filesSharing: Bool?
+        let recordingsSharing: Bool?
 
-        private enum CodingKeys: String, CodingKey { case proto, model, files, root, storage }
+        private enum CodingKeys: String, CodingKey {
+            case proto, model, files, root, storage, filesSharing, recordingsSharing
+        }
         init(from decoder: Decoder) throws {
             let values = try decoder.container(keyedBy: CodingKeys.self)
             proto = try values.decodeIfPresent(Int.self, forKey: .proto)
@@ -338,6 +351,8 @@ public final class FileWeaveFolderSource: RecordingSource, @unchecked Sendable {
             root = try values.decodeIfPresent(String.self, forKey: .root)
             // A future/malformed optional capacity field must not break the connectivity probe.
             storage = try? values.decode(PhoneStorageCapacity.self, forKey: .storage)
+            filesSharing = try? values.decode(Bool.self, forKey: .filesSharing)
+            recordingsSharing = try? values.decode(Bool.self, forKey: .recordingsSharing)
         }
     }
 
@@ -349,6 +364,7 @@ public final class FileWeaveFolderSource: RecordingSource, @unchecked Sendable {
         let mtime: Double
         let trashPath: String?
         let movedAt: Double?
+        let durationMillis: Int64?
     }
 
     struct TreeResponse: Decodable {
@@ -365,9 +381,15 @@ public final class FileWeaveFolderSource: RecordingSource, @unchecked Sendable {
     // MARK: RecordingSource
 
     public func uploadTranscript(path: String, text: String) throws {
+        try uploadTranscript(path: path, text: text, audioSHA256: nil)
+    }
+
+    public func uploadTranscript(path: String, text: String, audioSHA256: String?) throws {
+        var query = ["path": path]
+        if let audioSHA256 { query["sha256"] = audioSHA256 }
         let data = Data(text.utf8)
         guard data.count <= 1024 * 1024,
-              let url = Self.endpointURL(host: host, port: port, path: "/v1/transcript", query: ["path": path]) else {
+              let url = Self.endpointURL(host: host, port: port, path: "/v1/transcript", query: query) else {
             throw SourceError.server(L("转录文本过大或路径无效"))
         }
         var request = URLRequest(url: url)
@@ -388,7 +410,13 @@ public final class FileWeaveFolderSource: RecordingSource, @unchecked Sendable {
             return false
         }
         var req = URLRequest(url: url)
-        req.timeoutInterval = 2.5
+        // Establishing a relayed Tailnet path can take several round trips.
+        // Keep the short Bonjour/LAN timeout for a phone that just left Wi-Fi.
+        if let ip = IPv4Address(host)?.rawValue, ip[0] == 100, (64...127).contains(ip[1]) {
+            req.timeoutInterval = 8
+        } else {
+            req.timeoutInterval = 2.5
+        }
         req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         guard let (data, resp) = try? session.dataTaskSync(req) else {
             return false
@@ -404,6 +432,14 @@ public final class FileWeaveFolderSource: RecordingSource, @unchecked Sendable {
 
     public func storageCapacity() throws -> PhoneStorageCapacity? {
         try Self.capacity(fromStatus: get("/v1/status", timeout: 5))
+    }
+
+    func refreshSnapshot() async throws -> SourceSnapshot {
+        try Self.snapshot(fromTree: await get("/v1/tree", timeout: 45))
+    }
+
+    func refreshStatus() async throws -> StatusResponse {
+        try JSONDecoder().decode(StatusResponse.self, from: await get("/v1/status", timeout: 5))
     }
 
     static func capacity(fromStatus data: Data) throws -> PhoneStorageCapacity? {
@@ -426,7 +462,7 @@ public final class FileWeaveFolderSource: RecordingSource, @unchecked Sendable {
                                       // 0 或缺失都按「不知道删除时间」处理；0 不是 1970 年。
                                       movedAt: it.movedAt.flatMap { $0 > 0
                                           ? Date(timeIntervalSince1970: $0 / 1000) : nil },
-                                      remoteId: it.id)
+                                      remoteId: it.id, durationMillis: it.durationMillis)
             else { continue }
             if rec.isTrashed { trash.append(rec) } else { live.append(rec) }
         }
@@ -529,20 +565,24 @@ public final class FileWeaveFolderSource: RecordingSource, @unchecked Sendable {
            let data = try? Data(contentsOf: MacPaths.state.appendingPathComponent("active-peers.json")) {
             peers = FolderDiscovery.recentPeers(data: data, records: records)
         } else { peers = [] }
-        let candidates = browse(2.0) + peers
-        guard !candidates.isEmpty else { return FolderDiscoveryOutcome(source: nil, diagnosis: .phoneOffline) }
-
         var matchedAny = false
-        for c in candidates {
-            guard let matches = byFp[c.fp], let record = matches.first else { continue }
-            matchedAny = true
-            let source = FileWeaveFolderSource(host: c.host, port: c.port,
-                                               fp: c.fp, token: record.token,
-                                               deviceName: record.name)
-            if source.probe() {
-                return FolderDiscoveryOutcome(source: source, diagnosis: nil)
+        func probe(_ candidates: [FolderDiscovery.Candidate]) -> FileWeaveFolderSource? {
+            for c in candidates {
+                guard let record = byFp[c.fp]?.first else { continue }
+                matchedAny = true
+                let source = FileWeaveFolderSource(host: c.host, port: c.port, fp: c.fp,
+                                                   token: record.token, deviceName: record.name)
+                if source.probe() { return source }
             }
+            return nil
         }
+        // A recent, authenticated phone address can spare a second Bonjour search.
+        if let source = probe(peers) { return FolderDiscoveryOutcome(source: source, diagnosis: nil) }
+        let candidates = browse(2.0).filter { candidate in
+            !peers.contains { $0.host == candidate.host && $0.port == candidate.port && $0.fp == candidate.fp }
+        }
+        if let source = probe(candidates) { return FolderDiscoveryOutcome(source: source, diagnosis: nil) }
+        if !matchedAny && candidates.isEmpty { return FolderDiscoveryOutcome(source: nil, diagnosis: .phoneOffline) }
         // 广播里有配对过的那台但探测失败（锁屏断网、刚切 Wi-Fi），和
         // 广播的指纹全都对不上（手机重装 / 重置过共享密钥），必须分开报。
         let diagnosis: FolderLinkDiagnosis = matchedAny ? .unreachable : .pairingMismatch
@@ -579,14 +619,27 @@ public final class FileWeaveFolderSource: RecordingSource, @unchecked Sendable {
     }
 
     private func get(_ path: String, timeout: TimeInterval) throws -> Data {
+        let (data, response) = try session.dataTaskSync(readRequest(path, timeout: timeout))
+        return try checkedRead(data, response, path: path)
+    }
+
+    private func get(_ path: String, timeout: TimeInterval) async throws -> Data {
+        let (data, response) = try await session.data(for: readRequest(path, timeout: timeout))
+        return try checkedRead(data, response, path: path)
+    }
+
+    private func readRequest(_ path: String, timeout: TimeInterval) throws -> URLRequest {
         guard let url = Self.endpointURL(host: host, port: port, path: path) else {
             throw SourceError.server(L("请求 {0} 失败", path))
         }
-        var req = URLRequest(url: url)
-        req.timeoutInterval = timeout
-        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        let (data, resp) = try session.dataTaskSync(req)
-        guard let http = resp as? HTTPURLResponse, http.statusCode == 200 else {
+        var request = URLRequest(url: url)
+        request.timeoutInterval = timeout
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        return request
+    }
+
+    private func checkedRead(_ data: Data, _ response: URLResponse, path: String) throws -> Data {
+        guard (response as? HTTPURLResponse)?.statusCode == 200 else {
             throw SourceError.server(L("请求 {0} 失败", path))
         }
         return data
@@ -607,6 +660,7 @@ public final class FileWeaveFolderSource: RecordingSource, @unchecked Sendable {
         if let http = resp as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
             let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
             let detail = object?["error"] as? String
+            if path == "/v1/operations" { throw SourceError.server(localizedPhoneOperationError(detail ?? String(http.statusCode))) }
             throw SourceError.server(L("请求 {0} 失败：{1}", path, detail ?? String(http.statusCode)))
         }
         return data
@@ -699,7 +753,72 @@ struct PhoneFileListing: Decodable {
     let version: Int64
     let items: [PhoneFile]
 }
+struct PhoneRecentFile: Decodable, Identifiable, Hashable {
+    let name: String
+    let path: String
+    let size: Int64
+    let added: Double
+    var directory = false
+    var id: String { path }
+
+    // The recent-file index returns files. Only the older storage fallback can contain folders.
+    private enum CodingKeys: String, CodingKey { case name, path, size, added }
+}
+enum PhoneRecentError: LocalizedError {
+    case unsupported
+    case sharingDisabled
+    case invalidResponse
+
+    var errorDescription: String? {
+        switch self {
+        case .unsupported: L("请更新手机端以查看最近文件。")
+        case .sharingDisabled: L("手机已关闭文件共享。可在手机的“共享文件”中开启。")
+        case .invalidResponse: L("无法读取最近文件，请重试。")
+        }
+    }
+}
+
+private struct PhoneRecentListing: Decodable {
+    let enabled: Bool
+    let items: [PhoneRecentFile]
+}
 extension FileWeaveFolderSource {
+    private func cameraEndpoint(for path: String, base: String) -> String {
+        let ext = (path as NSString).pathExtension.lowercased()
+        let videos = ["mp4", "mkv", "webm", "3gp", "mov"]
+        return videos.contains(ext) ? "/v1/camera/videos\(base)" : "/v1/camera/photos\(base)"
+    }
+    func shareHistory(action: String? = nil, id: String? = nil) async throws -> PhoneShareSnapshot {
+        try await Task.detached {
+            let data: Data
+            if let action {
+                var request = ["action": action]
+                if let id { request["id"] = id }
+                data = try self.post("/v1/shares", body: JSONEncoder().encode(request))
+            } else { data = try self.get("/v1/shares", timeout: 8) }
+            return try JSONDecoder().decode(PhoneShareSnapshot.self, from: data)
+        }.value
+    }
+    func performFileOperation(action: String, item: PhoneActionItem, name: String? = nil,
+                              destination: PhoneActionItem? = nil) async throws -> PhoneActionResult {
+        struct Request: Encodable {
+            let action: String
+            let item: PhoneActionItem
+            let name: String?
+            let destination: PhoneActionItem?
+        }
+        let body = try JSONEncoder().encode(Request(action: action, item: item, name: name, destination: destination))
+        return try await Task.detached {
+            try JSONDecoder().decode(PhoneActionResult.self, from: self.post("/v1/operations", body: body))
+        }.value
+    }
+    func performBatchOperation(action: String, items: [PhoneActionItem]) async throws -> PhoneActionResult {
+        struct Request: Encodable { let action: String; let items: [PhoneActionItem] }
+        let body = try JSONEncoder().encode(Request(action: action, items: items))
+        return try await Task.detached {
+            try JSONDecoder().decode(PhoneActionResult.self, from: self.post("/v1/operations", body: body))
+        }.value
+    }
     private func storageRequest(path: String, selected: Bool, file: Bool) throws -> URLRequest {
         guard let url = Self.endpointURL(host: host, port: port, path: file ? "/v1/storage/file" : "/v1/storage",
                                         query: ["path": path, "selected": selected ? "1" : "0"]) else { throw SourceError.server(L("文件地址无效")) }
@@ -725,6 +844,25 @@ extension FileWeaveFolderSource {
         let listing = try JSONDecoder().decode(PhoneFileListing.self, from: data)
         guard listing.items.allSatisfy({ !$0.name.isEmpty && $0.name != "." && $0.name != ".." && !$0.name.contains("/") && !$0.name.contains("\\") && !$0.name.contains("\0") }) else { throw SourceError.server(L("手机返回了无效文件名")) }
         return listing
+    }
+    func listRecentFiles() async throws -> [PhoneRecentFile] {
+        guard let url = Self.endpointURL(host: host, port: port, path: "/v1/recent") else {
+            throw SourceError.server(L("文件地址无效"))
+        }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 20
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        let (data, response) = try await session.data(for: request)
+        let status = (response as? HTTPURLResponse)?.statusCode
+        if status == 404 || status == 501 { throw PhoneRecentError.unsupported }
+        guard status == 200 else { throw PhoneRecentError.invalidResponse }
+        let listing = try JSONDecoder().decode(PhoneRecentListing.self, from: data)
+        guard listing.enabled else { throw PhoneRecentError.sharingDisabled }
+        guard listing.items.allSatisfy({
+            !$0.name.isEmpty && !$0.path.isEmpty && !$0.path.contains("\\") && !$0.path.contains("\0") &&
+                $0.path.split(separator: "/", omittingEmptySubsequences: false).allSatisfy { !$0.isEmpty && $0 != "." && $0 != ".." }
+        }) else { throw PhoneRecentError.invalidResponse }
+        return listing.items
     }
     func downloadStorage(path: String, selected: Bool, to destination: URL) async throws {
         let (temporary, response) = try await session.download(for: storageRequest(path: path, selected: selected, file: true))
@@ -752,10 +890,27 @@ extension FileWeaveFolderSource {
     func downloadPreview(path: String, selected: Bool, to destination: URL, limit: Int64) async throws {
         try await downloadPinnedPreview(request: storageRequest(path: path, selected: selected, file: true), to: destination, limit: limit)
     }
-    func downloadScreenshot(path: String, to destination: URL, limit: Int64) async throws {
-        try await downloadPinnedPreview(request: screenshotRequest(endpoint: "/v1/screenshots/file", query: ["path": path]), to: destination, limit: limit)
+    func downloadStorageThumbnail(path: String, to destination: URL) async throws {
+        guard let url = Self.endpointURL(host: host, port: port, path: "/v1/storage/thumbnail", query: ["path": path]) else {
+            throw SourceError.server(L("文件地址无效"))
+        }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 12
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        try await downloadPinnedPreview(request: request, to: destination, limit: 512 * 1024,
+                                        expectedContentType: "image/jpeg")
     }
-    private func downloadPinnedPreview(request: URLRequest, to destination: URL, limit: Int64) async throws {
+    func downloadScreenshot(path: String, to destination: URL, limit: Int64) async throws {
+        let endpoint = path.hasPrefix("DCIM/Camera/") ? cameraEndpoint(for: path, base: "/file") : "/v1/screenshots/file"
+        try await downloadPinnedPreview(request: screenshotRequest(endpoint: endpoint, query: ["path": path]), to: destination, limit: limit)
+    }
+    func downloadScreenshotThumbnail(path: String, to destination: URL) async throws {
+        let endpoint = path.hasPrefix("DCIM/Camera/") ? cameraEndpoint(for: path, base: "/thumbnail") : "/v1/screenshots/thumbnail"
+        try await downloadPinnedPreview(request: screenshotRequest(endpoint: endpoint, query: ["path": path]),
+                                        to: destination, limit: 512 * 1024, expectedContentType: "image/jpeg")
+    }
+    private func downloadPinnedPreview(request: URLRequest, to destination: URL, limit: Int64,
+                                       expectedContentType: String = "application/octet-stream") async throws {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.timeoutIntervalForResource = 90
         let previewSession = URLSession(configuration: configuration, delegate: PreviewDownloadDelegate(fp: fp, limit: limit), delegateQueue: nil)
@@ -764,7 +919,7 @@ extension FileWeaveFolderSource {
         defer { try? FileManager.default.removeItem(at: temporary) }
         try Task.checkCancellation()
         guard let http = response as? HTTPURLResponse, http.statusCode == 200,
-              http.value(forHTTPHeaderField: "Content-Type") == "application/octet-stream" else { throw SourceError.server(L("手机已停止共享")) }
+              http.value(forHTTPHeaderField: "Content-Type") == expectedContentType else { throw SourceError.server(L("手机已停止共享")) }
         let size = (try FileManager.default.attributesOfItem(atPath: temporary.path)[.size] as? NSNumber)?.int64Value
         guard let size, size <= limit, size == http.expectedContentLength else { throw SourceError.server(L("文件传输不完整，请重试")) }
         try FileManager.default.moveItem(at: temporary, to: destination)
@@ -780,15 +935,24 @@ extension FileWeaveFolderSource {
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         return request
     }
-    func listScreenshots() async throws -> [PhoneScreenshot] {
-        let (data, response) = try await session.data(for: screenshotRequest(endpoint: "/v1/screenshots"))
+    func listScreenshots(collection: ScreenshotCollection = .screenshots) async throws -> [PhoneScreenshot] {
+        let (data, response) = try await session.data(for: screenshotRequest(endpoint: collection.endpoint))
         guard let http = response as? HTTPURLResponse else { throw SourceError.server(L("等待手机连接")) }
         if http.statusCode == 404 { throw SourceError.server(L("请更新手机端 FileWeave 以使用截图管理。")) }
         guard http.statusCode == 200 else { throw SourceError.server(L("手机截图不可用，请检查文件共享与所有文件访问权限。")) }
         return try PhoneScreenshot.decodeListing(data)
     }
-    func changeScreenshot(_ item: PhoneScreenshot, restore: Bool) async throws {
-        var request = try screenshotRequest(endpoint: restore ? "/v1/screenshots/restore" : "/v1/screenshots/trash")
+    func screenshotSyncStatus(retry: Bool = false) async throws -> ScreenshotSyncStatus? {
+        var request = try screenshotRequest(endpoint: "/v1/screenshots/sync")
+        if retry { request.httpMethod = "POST"; request.httpBody = Data() }
+        let (data, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse else { throw SourceError.server(L("等待手机连接")) }
+        if http.statusCode == 404 { return nil }
+        guard http.statusCode == 200 else { throw SourceError.server(L("无法读取手机截图同步状态。")) }
+        return try JSONDecoder().decode(ScreenshotSyncStatus.self, from: data)
+    }
+    func changeScreenshot(_ item: PhoneScreenshot, restore: Bool, collection: ScreenshotCollection = .screenshots) async throws {
+        var request = try screenshotRequest(endpoint: restore ? collection.endpoint + "/restore" : collection.endpoint + "/trash")
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         var body = ["id": item.id, "path": item.path]

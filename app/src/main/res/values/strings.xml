@@ -810,6 +810,9 @@
     <string name="fw_video_brightness">Brightness %1$d%%</string>
     <string name="fw_video_volume">Volume %1$d%%</string>
     <string name="fw_view_compact">Small list</string>
+    <string name="fw_view_extra_compact">Compact list</string>
+    <string name="fw_view_dense">Dense list</string>
+    <string name="fw_view_single_column">Single column on wide screens</string>
     <string name="fw_view_preview">List with preview</string>
     <string name="fw_show_details">Show file properties</string>
     <string name="fw_preview_hint">Select a file to preview</string>

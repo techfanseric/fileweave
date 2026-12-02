@@ -37,6 +37,8 @@ import me.zhanghai.android.files.util.getTextArray
 import me.zhanghai.android.files.util.hideTextInputLayoutErrorOnTextChange
 import me.zhanghai.android.files.util.isReady
 import me.zhanghai.android.files.util.launchSafe
+import me.zhanghai.android.files.util.showServerConnectionFailure
+import me.zhanghai.android.files.util.fileReadFailure
 import me.zhanghai.android.files.util.showToast
 import me.zhanghai.android.files.util.takeIfNotEmpty
 import me.zhanghai.android.files.util.viewModels
@@ -228,8 +230,7 @@ class EditSftpServerFragment : Fragment() {
             }
             is ActionState.Error -> {
                 val throwable = state.throwable
-                throwable.printStackTrace()
-                showToast(throwable.toString())
+                showToast(fileReadFailure(throwable))
                 viewModel.finishReadingPrivateKeyFile()
             }
         }
@@ -264,9 +265,8 @@ class EditSftpServerFragment : Fragment() {
             }
             is ActionState.Error -> {
                 val throwable = state.throwable
-                throwable.printStackTrace()
-                showToast(throwable.toString())
                 viewModel.finishConnecting()
+                requireContext().showServerConnectionFailure(throwable, ::connectAndAdd)
             }
         }
     }

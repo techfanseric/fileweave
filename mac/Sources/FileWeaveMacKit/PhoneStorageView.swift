@@ -1,4 +1,20 @@
 import SwiftUI
+
+/// Reuses the existing connection row, without adding another footer.
+struct PhoneStorageFooter: View {
+    @EnvironmentObject private var app: AppState
+    var body: some View {
+        if let sample = app.storageSample {
+            HStack(spacing: 4) {
+                if !app.storageIsCurrent || !app.link.isReady { Image(systemName: "clock") }
+                Text(L("可用 {0} / 共 {1}", PhoneStorageFormat.bytes(sample.capacity.availableBytes), PhoneStorageFormat.bytes(sample.capacity.totalBytes)))
+                    .monospacedDigit()
+            }
+            .font(.caption).foregroundStyle(.secondary).fixedSize()
+            .help(L("机身存储 · {0}", PhoneStorageFormat.date(sample.date)))
+        }
+    }
+}
 import Charts
 
 /// Always visible beside the file/recordings column, independently of its navigation state.

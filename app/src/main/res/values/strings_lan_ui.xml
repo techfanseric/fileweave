@@ -1,4 +1,7 @@
 <resources>
+    <string name="fw_lan_stop_this_share">Stop this share</string>
+    <string name="fw_lan_preparing_replacement">Preparing a new share…</string>
+    <string name="fw_lan_manual_code">Manual access code · %1$s</string>
     <string name="fw_lan_running">Sharing is on</string>
     <string name="fw_lan_review_heading">Review received content</string>
     <string name="fw_lan_session_note">Same local network · revoked when sharing stops</string>

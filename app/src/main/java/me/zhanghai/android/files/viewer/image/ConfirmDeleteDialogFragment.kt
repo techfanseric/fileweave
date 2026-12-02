@@ -28,8 +28,9 @@ class ConfirmDeleteDialogFragment : AppCompatDialogFragment() {
 
     override fun onCreateDialog(savedInstanceState: Bundle?): Dialog {
         return MaterialAlertDialogBuilder(requireContext(), theme)
+            .setTitle(R.string.fw_file_delete_permanent_title)
             .setMessage(getString(R.string.image_viewer_delete_message_format, args.path.fileName))
-            .setPositiveButton(android.R.string.ok) { _, _ -> listener.delete(args.path) }
+            .setPositiveButton(R.string.fw_file_delete_permanent) { _, _ -> listener.delete(args.path) }
             .setNegativeButton(android.R.string.cancel, null)
             .create()
     }

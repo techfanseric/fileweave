@@ -13,10 +13,14 @@ import android.provider.MediaStore
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Observer
 import java.io.File
+import java.io.InputStream
+import me.zhanghai.android.files.folderbridge.ScreenshotBackend
 import me.zhanghai.android.files.settings.Settings
 import me.zhanghai.android.files.util.valueCompat
+import org.json.JSONArray
+import org.json.JSONObject
 
-/** Event-driven sync of new images and finished videos inside Pictures/Screenshots.
+/** Event-driven sync of new images and finished videos inside supported screenshot folders.
  * No gallery-wide uploads or background polling; API 29+ excludes pending media rows.
  * Legacy devices observe completed writes in the same directory.
  */
@@ -35,20 +39,22 @@ object ScreenshotSync {
     private var serviceConnected = false
 
     /** 观察器是否真正注册（开关关闭时为 false，即使服务仍连接）。仅在主线程访问。 */
-    private var observing = false
+    @Volatile private var observing = false
     private var appContext: Context? = null
     private var handlerThread: HandlerThread? = null
-    private var worker: Handler? = null
+    @Volatile private var worker: Handler? = null
     private var contentObserver: ContentObserver? = null
-    private var fileObserver: FileObserver? = null
+    private val fileObservers = mutableListOf<FileObserver>()
     private var settingsObserved = false
     private var startedAtSeconds = 0L
 
-    /**
-     * 已上传/已放弃的文件 key -> 记录时间。仅在 worker 线程读写，stop 时在主线程
-     * 清空，用锁串一下避免结构被并发写坏。
-     */
-    private val remembered = LinkedHashMap<String, Long>()
+    private enum class Result { SENDING, SENT, FAILED }
+    private class Capture(val name: String, val pin: String, val open: () -> InputStream?) {
+        val time = System.currentTimeMillis()
+        var result = Result.SENDING
+        var uploading = false
+    }
+    private val captures = LinkedHashMap<String, Capture>()
 
     /** 让截屏推送开关即时生效：关掉立刻注销观察者，重开且仍连接则立刻恢复。 */
     private val settingObserver = Observer<Boolean> { enabled ->
@@ -63,6 +69,7 @@ object ScreenshotSync {
     fun start(context: Context) {
         val app = context.applicationContext
         ContextCompat.getMainExecutor(app).execute {
+            if (!BackgroundConnections.active) return@execute
             serviceConnected = true
             // 单例随进程存活，持应用级 Context 即可，不持有任何组件引用。
             appContext = app
@@ -110,22 +117,19 @@ object ScreenshotSync {
         }
     }
 
-    /** API 23–28：没有 RELATIVE_PATH，直接观察 Screenshots 目录的文件事件。 */
+    /** API 23–28：没有 RELATIVE_PATH，直接观察支持目录的文件事件。 */
     @Suppress("DEPRECATION")
     private fun observeScreenshotsDirectory(app: Context) {
-        val directory = File(
-            Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES),
-            "Screenshots"
-        )
-        val observer = object : FileObserver(directory.absolutePath, FileObserver.CLOSE_WRITE or FileObserver.MOVED_TO) {
-            override fun onEvent(event: Int, path: String?) {
-                // path 只是文件名；转回完整路径后丢给 worker 串行处理，避免占用
-                // FileObserver 的公共分发线程做网络 IO。
-                if (path != null) worker?.post { uploadLegacy(app, File(directory, path)) }
+        for (relative in ScreenshotBackend.DIRECTORIES) {
+            val directory = File(Environment.getExternalStorageDirectory(), relative)
+            val observer = object : FileObserver(directory.absolutePath, FileObserver.CLOSE_WRITE or FileObserver.MOVED_TO) {
+                override fun onEvent(event: Int, path: String?) {
+                    if (path != null) worker?.post { uploadLegacy(app, File(directory, path)) }
+                }
             }
+            observer.startWatching()
+            fileObservers.add(observer)
         }
-        observer.startWatching()
-        fileObserver = observer
     }
 
     private fun stopObserving() {
@@ -133,13 +137,15 @@ object ScreenshotSync {
         observing = false
         contentObserver?.let { appContext?.contentResolver?.unregisterContentObserver(it) }
         contentObserver = null
-        fileObserver?.stopWatching()
-        fileObserver = null
-        // quitSafely 让在途的上传跑完再退出线程；之后的 post 会被直接丢弃。
-        handlerThread?.quitSafely()
+        fileObservers.forEach { it.stopWatching() }
+        fileObservers.clear()
+        worker?.removeCallbacksAndMessages(null)
+        handlerThread?.quit()
         handlerThread = null
         worker = null
-        synchronized(remembered) { remembered.clear() }
+        synchronized(captures) {
+            captures.values.filter { it.result == Result.SENDING && !it.uploading }.forEach { it.result = Result.FAILED }
+        }
     }
 
     /** API 29+：落库通知到达后，查最近窗口内 Screenshots 目录的新图片与已完成的视频。 */
@@ -152,14 +158,12 @@ object ScreenshotSync {
             MediaStore.Images.Media.DATE_MODIFIED,
             MediaStore.Images.Media.RELATIVE_PATH
         )
-        // 隐私边界：不用 LIKE 'Pictures/Screenshots%'，那个写法会误伤同前缀目录
-        // （如手工建的 ScreenshotsBackup）；只认目录本身或其一级及更深的子目录。
-        val selection = "${MediaStore.Images.Media.DATE_MODIFIED} >= ?" +
-            " AND (${MediaStore.Images.Media.RELATIVE_PATH} = ?" +
-            " OR ${MediaStore.Images.Media.RELATIVE_PATH} LIKE ?)" +
+        val pathColumn = MediaStore.Images.Media.RELATIVE_PATH
+        val paths = ScreenshotBackend.DIRECTORIES.joinToString(" OR ") { "$pathColumn = ? OR $pathColumn LIKE ?" }
+        val selection = "${MediaStore.Images.Media.DATE_MODIFIED} >= ? AND ($paths)" +
             " AND ${MediaStore.MediaColumns.IS_PENDING} = 0" +
             " AND ${MediaStore.Files.FileColumns.MEDIA_TYPE} IN (1, 3)"
-        val arguments = arrayOf(since.toString(), "Pictures/Screenshots/", "Pictures/Screenshots/%")
+        val arguments = (listOf(since.toString()) + ScreenshotBackend.DIRECTORIES.flatMap { listOf("$it/", "$it/%") }).toTypedArray()
         try {
             app.contentResolver.query(
                 MediaStore.Files.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY),
@@ -169,8 +173,17 @@ object ScreenshotSync {
                 while (cursor.moveToNext()) {
                     val id = cursor.getLong(0)
                     val name = cursor.getString(1) ?: continue
-                    val dateAdded = cursor.getLong(2)
-                    uploadFromMediaStore(app, config, id, name, dateAdded)
+                    val modified = cursor.getLong(2)
+                    val directory = cursor.getString(3).orEmpty().trimEnd('/')
+                    if (!ScreenshotBackend.isCaptureDirectory(directory)) continue
+                    val uri = ContentUris.withAppendedId(MediaStore.Files.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY), id)
+                    sendNew(app, config, "media:$id:$modified", name) {
+                        val stillSameCapture = app.contentResolver.query(uri, projection, null, null, null)?.use { current ->
+                            current.moveToFirst() && current.getString(1) == name && current.getLong(2) == modified &&
+                                current.getString(3).orEmpty().trimEnd('/') == directory
+                        } == true
+                        if (stillSameCapture) app.contentResolver.openInputStream(uri) else null
+                    }
                 }
             }
         } catch (_: Exception) {
@@ -178,48 +191,67 @@ object ScreenshotSync {
         }
     }
 
-    private fun uploadFromMediaStore(app: Context, config: BridgeConfig, id: Long, name: String, dateAdded: Long) {
-        // 去重 key 用行 id + dateAdded：同秒多张、同名覆盖都能区分；插入/扫描的
-        // 重复通知在这里被挡掉。先记录后上传：失败也不重试同一文件（静默放弃）。
-        if (!remember("media:$id:$dateAdded")) return
-        val bridge = BridgeClient(config)
-        try {
-            val uri = ContentUris.withAppendedId(
-                MediaStore.Files.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY), id)
-            app.contentResolver.openInputStream(uri)?.use { input ->
-                // 文件名保持原截屏名（DISPLAY_NAME），Mac 端同名不会互相覆盖。
-                bridge.upload(name, input)
-            }
-        } catch (_: Exception) {
-            // 上传失败（Mac 临时不可达等）静默放弃，不做重试队列。
-        } finally {
-            bridge.close()
-        }
-    }
-
-    /** API 23–28 分支：直接读 Screenshots 目录里的新文件。 */
+    /** API 23–28 分支：直接读支持目录里的新文件。 */
     @Suppress("DEPRECATION")
     private fun uploadLegacy(app: Context, file: File) {
         // 只推常见截图与录屏格式，目录里可能混有第三方应用写入的其他文件。
-        if (!file.isFile || file.extension.lowercase() !in setOf("png", "jpg", "jpeg", "webp", "mp4", "mkv", "webm", "3gp")) return
-        if (!remember("file:${file.absolutePath}")) return
+        if (!file.isFile || file.canonicalFile != file.absoluteFile || !ScreenshotBackend.isCapture(file.name)) return
         val config = BridgeStore.read(app) ?: return
-        val bridge = BridgeClient(config)
-        try {
-            file.inputStream().use { input -> bridge.upload(file.name, input) }
-        } catch (_: Exception) {
-            // 同上：失败即弃，下次截屏再试。
-        } finally {
-            bridge.close()
+        val modified = file.lastModified()
+        sendNew(app, config, "file:${file.absolutePath}:$modified", file.name) {
+            file.takeIf { it.lastModified() == modified && it.canonicalFile == it.absoluteFile }?.inputStream()
         }
     }
 
-    private fun remember(key: String): Boolean {
-        synchronized(remembered) {
-            if (remembered.containsKey(key)) return false
-            if (remembered.size >= MAX_REMEMBERED) remembered.clear()
-            remembered[key] = System.currentTimeMillis()
-            return true
+    private fun sendNew(app: Context, config: BridgeConfig, key: String, name: String, open: () -> InputStream?) {
+        val capture = synchronized(captures) {
+            if (!observing || captures.containsKey(key)) return
+            if (captures.size >= MAX_REMEMBERED) captures.remove(captures.keys.first())
+            Capture(name, config.pin, open).also { captures[key] = it }
         }
+        upload(app, capture)
+    }
+
+    private fun upload(app: Context, capture: Capture) {
+        synchronized(captures) {
+            if (capture.result != Result.SENDING || capture.uploading) return
+            capture.uploading = true
+        }
+        val config = BridgeStore.read(app)?.takeIf { it.pin == capture.pin }
+        val bridge = if (observing && config != null) BackgroundConnections.automaticClient(config) else null
+        var sent = false
+        try {
+            if (bridge != null) capture.open()?.use { input ->
+                bridge.upload(capture.name, input)
+                sent = true
+            }
+        } catch (_: Exception) {
+            // Keep the failure available for an explicit retry after reconnect.
+        } finally {
+            bridge?.let(BackgroundConnections::releaseClient)
+            synchronized(captures) {
+                capture.uploading = false
+                capture.result = if (sent) Result.SENT else Result.FAILED
+            }
+        }
+    }
+
+    fun status(context: Context, retry: Boolean): String {
+        val pin = BridgeStore.read(context)?.pin
+        val handler = worker
+        val enabled = Settings.SCREENSHOT_SYNC.valueCompat
+        val canRetry = enabled && observing && handler != null
+        val results = synchronized(captures) {
+            val entries = captures.values.filter { it.pin == pin }
+            if (retry && canRetry) for (capture in entries.filter { it.result == Result.FAILED }) {
+                capture.result = Result.SENDING
+                if (handler?.post { upload(context, capture) } != true) capture.result = Result.FAILED
+            }
+            JSONArray(entries.takeLast(8).reversed().map { capture ->
+                JSONObject().put("name", capture.name).put("time", capture.time)
+                    .put("result", capture.result.name.lowercase(java.util.Locale.ROOT))
+            })
+        }
+        return JSONObject().put("enabled", enabled).put("canRetry", canRetry).put("items", results).toString()
     }
 }

@@ -93,7 +93,12 @@ class ClipboardActivity : FeatureActivity() {
     }
 
     private fun copyToPhone(text: String) {
-        AutomaticClipboard.receive(this, text)
+        try {
+            AutomaticClipboard.writeFromMac(this, text)
+        } catch (_: Exception) {
+            Toast.makeText(this, R.string.fw_clipboard_write_failed, Toast.LENGTH_SHORT).show()
+            return
+        }
         // 复制发生在主线程，历史写盘放后台执行；预览截断由 Entry.clipboard 统一处理。
         lifecycleScope.launch(Dispatchers.IO) {
             BridgeHistoryStore.add(this@ClipboardActivity, BridgeHistoryStore.Entry.clipboard(outgoing = false, text = text))

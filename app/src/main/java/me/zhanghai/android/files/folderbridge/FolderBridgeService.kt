@@ -11,14 +11,13 @@ import android.os.Environment
 import android.os.IBinder
 import android.os.StatFs
 import androidx.annotation.WorkerThread
-import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.LiveData
 import androidx.lifecycle.MutableLiveData
 import me.zhanghai.android.files.R
-import me.zhanghai.android.files.app.NotificationIds
 import me.zhanghai.android.files.app.application
 import me.zhanghai.android.files.bridge.BridgeStore
+import me.zhanghai.android.files.bridge.MacLinkNotification
 import me.zhanghai.android.files.compat.mainExecutorCompat
 import me.zhanghai.android.files.util.WakeWifiLock
 import me.zhanghai.android.files.util.createIntent
@@ -50,11 +49,10 @@ class FolderBridgeService : Service() {
 
     private lateinit var wakeWifiLock: WakeWifiLock
 
-    private lateinit var notification: FolderBridgeNotification
-
     private val executorService = Executors.newSingleThreadExecutor()
 
-    private var server: FolderBridgeServer? = null
+    @Volatile private var stopping = false
+    @Volatile private var server: FolderBridgeServer? = null
 
     private var nsd: FolderBridgeNsd? = null
 
@@ -64,27 +62,32 @@ class FolderBridgeService : Service() {
         super.onCreate()
 
         wakeWifiLock = WakeWifiLock(FolderBridgeService::class.java.simpleName)
-        notification = FolderBridgeNotification(this)
         executeStart()
     }
 
     override fun onBind(intent: Intent): IBinder? = null
 
-    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int = START_STICKY
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int = START_NOT_STICKY
 
     override fun onDestroy() {
         super.onDestroy()
 
+        MacLinkNotification.stopForeground(this)
         executeStop()
         executorService.shutdown()
     }
 
     private fun executeStart() {
+        if (!me.zhanghai.android.files.bridge.BackgroundConnections.active) {
+            MacLinkNotification.startForeground(this)
+            stopSelf()
+            return
+        }
         if (status.state == State.STARTING || status.state == State.RUNNING) {
             return
         }
         wakeWifiLock.isAcquired = true
-        notification.startForeground()
+        MacLinkNotification.startForeground(this)
         status = Status(State.STARTING)
         executorService.execute {
             try { doStart() } catch (error: Exception) {
@@ -94,35 +97,41 @@ class FolderBridgeService : Service() {
     }
 
     private fun onStartError(error: String?) {
+        if (stopping) return
         server?.stop(); server = null
         observer?.stop(); observer = null
         nsd?.stop(); nsd = null
         // Failure is stated plainly in the status line and as a toast; nothing keeps running.
         status = Status(State.STOPPED, error = error)
         showToast(error ?: getString(R.string.fw_folder_bridge_error_start_unknown))
-        notification.stopForeground()
         wakeWifiLock.isAcquired = false
         stopSelf()
     }
 
     private fun executeStop() {
+        stopping = true
         if (status.state == State.STOPPING || status.state == State.STOPPED) {
             return
         }
         status = Status(State.STOPPING)
         executorService.execute { doStop() }
-        notification.stopForeground()
         wakeWifiLock.isAcquired = false
     }
 
     @WorkerThread
     private fun postStatus(status: Status) {
-        mainExecutorCompat.execute { this.status = status }
+        mainExecutorCompat.execute {
+            if (!stopping || status.state == State.STOPPED) this.status = status
+            if (status.state == State.STOPPED &&
+                me.zhanghai.android.files.bridge.BackgroundConnections.active) {
+                PairedShares.ensureStarted(this)
+            }
+        }
     }
 
     @WorkerThread
     private fun doStart() {
-        if (server != null) {
+        if (stopping || server != null) {
             return
         }
         // 目录决策顺序：用户显式选择的 SAF 目录优先；未选择时若已授予所有文件访问
@@ -178,8 +187,8 @@ class FolderBridgeService : Service() {
             }
             return
         }
-        val kernel = FolderBridgeKernel(backend, token, Build.MODEL) { path, text ->
-            TranscriptStore.save(this, path, text)
+        val kernel = FolderBridgeKernel(backend, token, Build.MODEL) { path, text, digest ->
+            TranscriptStore.save(this, backend, path, text, digest)
         }
         kernel.receiveClipboard = { text ->
             val done = java.util.concurrent.CountDownLatch(1)
@@ -192,21 +201,40 @@ class FolderBridgeService : Service() {
             check(done.await(3, java.util.concurrent.TimeUnit.SECONDS) && !failed.get())
         }
         kernel.storageBackend = PairedShares::backend
+        kernel.storageMountBackend = PairedShares::mountBackend
+        kernel.storageThumbnail = PairedShares::storageThumbnail
+        kernel.filesEnabled = { PairedShares.files }
+        kernel.recentFiles = { RecentFilesBridge.list(this) }
         kernel.storageCapacity = {
             val stat = StatFs(Environment.getExternalStorageDirectory().path)
             FolderBridgeKernel.StorageCapacity(stat.totalBytes, stat.availableBytes)
         }
         kernel.selectionVersion = { PairedShares.selectionVersion }
         kernel.recordingsEnabled = { PairedShares.recordings }
-        val screenshots = ScreenshotBackend(Environment.getExternalStorageDirectory()) { file ->
+        val mediaChanged: (java.io.File) -> Unit = { file ->
             android.media.MediaScannerConnection.scanFile(this, arrayOf(file.absolutePath), null, null)
         }
+        val primary = Environment.getExternalStorageDirectory()
+        val screenshots = ScreenshotBackend(primary, changed = mediaChanged)
+        val cameraPhotos = ScreenshotBackend(primary, PhoneMediaCollection.CAMERA_PHOTOS, mediaChanged)
+        val cameraVideos = ScreenshotBackend(primary, PhoneMediaCollection.CAMERA_VIDEOS, mediaChanged)
+        kernel.cameraBackend = { collection ->
+            if (!PairedShares.files) null else when (collection) {
+                PhoneMediaCollection.CAMERA_PHOTOS -> cameraPhotos
+                PhoneMediaCollection.CAMERA_VIDEOS -> cameraVideos
+                else -> null
+            }
+        }
         kernel.screenshotsBackend = { screenshots.takeIf { PairedShares.files } }
+        kernel.screenshotThumbnail = screenshots::thumbnail
+        kernel.screenshotSyncStatus = { retry -> me.zhanghai.android.files.bridge.ScreenshotSync.status(this, retry) }
+        kernel.shareHistory = me.zhanghai.android.files.lanshare.PhoneShareHistory::request
+        kernel.fileOperation = PairedFileOperations(this, backend, screenshots)::perform
+        kernel.recordingDurationMillis = RecordingDurations(this, backend)::durationMillis
         kernel.onScan = { count ->
             mainExecutorCompat.execute {
                 if (this.status.state == State.RUNNING) {
                     this.status = this.status.copy(fileCount = count)
-                    notification.update()
                 }
             }
         }
@@ -222,6 +250,7 @@ class FolderBridgeService : Service() {
                 }
             }
         }
+        if (stopping) { server.stop(); return }
         try {
             server.start()
         } catch (error: Exception) {
@@ -236,6 +265,7 @@ class FolderBridgeService : Service() {
 
         // 录音实时性：server 已可服务后启动观察者，新录音秒级推给 Mac（见 FolderBridgeObserver，
         // 失败静默、绝不占用 server 的线程）。此处只接线，观察者生命周期与本服务一致。
+        if (stopping) { server.stop(); return }
         val observer = FolderBridgeObserver(this, backend)
         observer.start()
         this.observer = observer
@@ -250,14 +280,12 @@ class FolderBridgeService : Service() {
             mainExecutorCompat.execute {
                 if (this.status.state == State.RUNNING && !this.status.nsdFailed) {
                     this.status = this.status.copy(nsdFailed = failed)
-                    notification.update()
                 }
             }
         }
 
         val started = Status(State.RUNNING, port = FolderBridgeServer.DEFAULT_PORT)
         postStatus(started)
-        notification.update()
     }
 
 
@@ -293,6 +321,8 @@ class FolderBridgeService : Service() {
             get() = _statusLiveData
 
         fun start(context: Context) {
+            if (!me.zhanghai.android.files.bridge.BackgroundConnections.active ||
+                _statusLiveData.valueCompat.state == State.STOPPING) return
             ContextCompat.startForegroundService(
                 context, Intent(context, FolderBridgeService::class.java)
             )
@@ -305,8 +335,11 @@ class FolderBridgeService : Service() {
         fun toggle(context: Context) {
             when (val state = _statusLiveData.valueCompat.state) {
                 State.STARTING, State.STOPPING -> {}
-                State.RUNNING -> stop(context)
-                State.STOPPED -> start(context)
+                State.RUNNING -> me.zhanghai.android.files.bridge.BackgroundConnections.stop()
+                State.STOPPED -> {
+                    me.zhanghai.android.files.bridge.BackgroundConnections.resume()
+                    start(context)
+                }
                 else -> throw AssertionError(state)
             }
         }
@@ -387,34 +420,11 @@ class FolderBridgeNsd(private val context: Context) {
     }
 }
 
-/** The persistent notification is merged with the bridge connection's (see MacLinkNotification). */
-class FolderBridgeNotification(private val service: Service) {
-    fun startForeground() {
-        service.startForeground(
-            NotificationIds.BRIDGE_CONNECTION,
-            me.zhanghai.android.files.bridge.MacLinkNotification.build(service)
-        )
-    }
-
-    fun update() {
-        me.zhanghai.android.files.bridge.MacLinkNotification.notify(service)
-    }
-
-    fun stopForeground() {
-        ServiceCompat.stopForeground(service, ServiceCompat.STOP_FOREGROUND_REMOVE)
-        // 本服务退出前台会连带移除合并通知，由常驻的连接服务补回来。
-        me.zhanghai.android.files.bridge.BridgeConnectionService.repostIfRunning()
-    }
-}
-
 class FolderBridgeReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         when (val action = intent.action) {
             ACTION_STOP -> {
-                PairedShares.files = false
-                PairedShares.recordings = false
-                PairedShares.clearSelection()
-                FolderBridgeService.stop(context)
+                me.zhanghai.android.files.bridge.BackgroundConnections.stop()
             }
             else -> throw IllegalArgumentException(action)
         }

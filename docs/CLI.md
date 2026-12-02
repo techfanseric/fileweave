@@ -80,15 +80,15 @@ fileweave clipboard set --input ./message.txt --to mac
 
 `set` requires a UTF-8 file or noninteractive stdin, up to 256 KiB. Raw text is not accepted as a command argument, avoiding process-list/shell-history exposure. It writes the requested clipboard and returns byte count, not the text. Mac clipboard writes retain the app's existing Mac-to-phone forwarding behavior while the app is running.
 
-## Inbox and existing transcripts
+## Transfer history and existing transcripts
 
 ```sh
-fileweave inbox list
+fileweave transfers list
 fileweave transcripts list
 fileweave transcripts read --id 'RECORDING_PATH_FROM_LIST'
 ```
 
-These commands read local metadata/text and work without a phone. They do not start downloads, transcription, paid model requests, or summaries; they do not update read markers or rewrite the library. Inbox results give local paths for persistent copies. Transcript reads are restricted to existing text under the transcript directory. Missing libraries are not created by listing.
+These commands read local metadata/text and work without a phone. They do not start downloads, transcription, paid model requests, or summaries; they do not update read markers or rewrite the library. Transfer results are metadata records and can include paths to files saved in the system Downloads folder. Clearing history in the Mac app removes only these records, not downloaded files. Transcript reads are restricted to existing text under the transcript directory. Missing libraries are not created by listing.
 
 ## Exit codes
 
@@ -111,4 +111,4 @@ Mac 应用附带原生 `fileweave` 命令，供 AI 和脚本使用。安装后�
 
 复用现有配对、证书固定和认证，不依赖 ADB，不新增服务端口。多设备用 `--device` 明确选择。下载必须用 `--output` 指定完整路径，已有目标不覆盖；文本临时读取不超过 2 MiB，失败或取消不发布半份下载。截图／录音只能移入可恢复回收站、还原，不提供永久删除。
 
-剪贴板 `get` 只能获取 Mac 最近已收到的手机文本，不能突破 Android 后台限制；返回手机 FileWeave 或点击通知发送后再读取。`set` 从 UTF-8 文件或标准输入读取，不把正文放在命令行参数里。收件箱与已有转录支持只读查询；本版本不从 CLI 发起转录或付费摘要。代用户删除、还原、发送剪贴板前，AI 应先获得用户对该具体操作的授权。
+剪贴板 `get` 只能获取 Mac 最近已收到的手机文本，不能突破 Android 后台限制；返回手机 FileWeave 或点击通知发送后再读取。`set` 从 UTF-8 文件或标准输入读取，不把正文放在命令行参数里。传送历史与已有转录支持只读查询；清除传送历史只删除记录，不删除“下载”中的文件。本版本不从 CLI 发起转录或付费摘要。代用户删除、还原、发送剪贴板前，AI 应先获得用户对该具体操作的授权。

@@ -38,6 +38,9 @@
     <dimen name="small_icon_size">18dp</dimen>
     <dimen name="icon_size">24dp</dimen>
     <dimen name="large_icon_size">40dp</dimen>
+    <!-- File rows use a slightly smaller preview than other large-icon surfaces so a
+         thumbnail supports, rather than determines, a three-line metadata rhythm. -->
+    <dimen name="file_list_thumbnail_size">36dp</dimen>
     <dimen name="touch_target_size">48dp</dimen>
     <dimen name="touch_target_icon_padding">12dp</dimen>
     <dimen name="touch_target_large_icon_padding">4dp</dimen>

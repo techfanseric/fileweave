@@ -80,9 +80,8 @@ class PairingTests(unittest.TestCase):
         request_id = self.start()
         path = self.bridge.pairings.decisions / (request_id + '.json')
         path.write_text(json.dumps({'approved': True}))
-        self.bridge.pairings.tick()
-        self.assertFalse(path.exists())
         self.assertEqual(self.request('pair/poll', {'id': request_id, 'nonce': self.nonce})[1]['state'], 'approved')
+        self.assertFalse(path.exists())
         token = self.request('pair/poll', {'id': request_id, 'nonce': self.nonce})[1]['token']
         self.assertFalse(self.bridge.pairings.path.exists())
         self.assertEqual(self.request('files', token=token)[0], 200)
@@ -90,11 +89,9 @@ class PairingTests(unittest.TestCase):
 
     def test_auto_approve_marker_approves_pending_without_dialog(self):
         request_id = self.start()
-        self.bridge.pairings.tick()
         self.assertEqual(self.request('pair/poll', {'id': request_id, 'nonce': self.nonce})[1]['state'],
                          'pending')
         (Path(self.temp.name) / 'auto-approve').write_text('')
-        self.bridge.pairings.tick()
         token = self.request('pair/poll', {'id': request_id, 'nonce': self.nonce})[1]['token']
         self.assertEqual(self.request('files', token=token)[0], 200)
 

@@ -28,6 +28,7 @@ import me.zhanghai.android.files.provider.root.RootAccessLiveData
 import me.zhanghai.android.files.settings.Settings
 import me.zhanghai.android.files.settings.SettingsActivity
 import me.zhanghai.android.files.settings.StandardDirectoryListActivity
+import me.zhanghai.android.files.settings.confirmPhoneServerStart
 import me.zhanghai.android.files.storage.AddStorageDialogActivity
 import me.zhanghai.android.files.storage.FileSystemRoot
 import me.zhanghai.android.files.storage.Storage
@@ -231,7 +232,7 @@ private class AddStorageItem : NavigationItem() {
     override val iconRes: Int = R.drawable.add_icon_white_24dp
 
     override fun getTitle(context: Context): String =
-        context.getString(R.string.navigation_add_storage)
+        context.getString(R.string.fw_connect_remote_storage)
 
     override fun onClick(listener: Listener) {
         listener.launchIntent(AddStorageDialogActivity::class.createIntent())
@@ -413,13 +414,13 @@ private val menuItems: List<NavigationItem>
     @Size(4)
     get() = listOf(
         ServerMenuItem(false,
-            R.drawable.shared_directory_icon_white_24dp, R.string.navigation_ftp_server,
+            R.drawable.shared_directory_icon_white_24dp, R.string.fw_share_this_phone_ftp,
             FtpServerActivity::class.createIntent()
         ),
         // WebDAV 与 FTP 同属「文件共享」能力，紧挨 FTP 服务器放；图标用 computer 系
         // （挂载端通常是电脑），与顶部的 Mac 共享条目共用视觉语言。
         ServerMenuItem(true,
-            R.drawable.computer_icon_white_24dp, R.string.navigation_webdav_server,
+            R.drawable.computer_icon_white_24dp, R.string.fw_share_this_phone_webdav,
             WebDavServerActivity::class.createIntent()
         ),
         IntentMenuItem(
@@ -466,8 +467,12 @@ private class ServerMenuItem(
     override val switchChecked: Boolean get() = state == "RUNNING" || state == "STARTING"
     override val switchEnabled: Boolean get() = state == "RUNNING" || state == "STOPPED"
     override fun toggle(context: Context) {
-        if (webDav) me.zhanghai.android.files.webdavserver.WebDavServerService.toggle(context)
-        else me.zhanghai.android.files.ftpserver.FtpServerService.toggle(context)
+        val toggleService = {
+            if (webDav) me.zhanghai.android.files.webdavserver.WebDavServerService.toggle(context)
+            else me.zhanghai.android.files.ftpserver.FtpServerService.toggle(context)
+        }
+        if (state == "STOPPED") confirmPhoneServerStart(context, webDav, { context.startActivity(intent) }, toggleService)
+        else toggleService()
     }
     override fun onClick(listener: Listener) {}
     override fun configure(listener: Listener) { listener.launchIntent(intent) }

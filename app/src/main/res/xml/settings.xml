@@ -55,7 +55,28 @@
             app:useSimpleSummaryProvider="true" />
     </PreferenceCategory>
 
+    <PreferenceCategory android:title="@string/fw_background_connections_title">
+        <rikka.preference.SimpleMenuPreference
+            android:key="background_connection_idle_minutes"
+            android:title="@string/fw_background_idle_title"
+            android:defaultValue="30"
+            android:entries="@array/fw_background_idle_entries"
+            android:entryValues="@array/fw_background_idle_values"
+            app:useSimpleSummaryProvider="true" />
+        <Preference
+            android:selectable="false"
+            android:summary="@string/fw_background_idle_summary" />
+    </PreferenceCategory>
+
     <PreferenceCategory android:title="@string/settings_behavior_title">
+
+        <rikka.preference.SimpleMenuPreference
+            android:key="file_startup"
+            android:title="@string/fw_file_startup"
+            android:defaultValue="RECENT"
+            android:entries="@array/fw_file_startup_entries"
+            android:entryValues="@array/fw_file_startup_values"
+            app:useSimpleSummaryProvider="true" />
 
         <me.zhanghai.android.files.settings.DefaultDirectoryPreference
             android:key="@string/pref_key_file_list_default_directory"

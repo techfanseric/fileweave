@@ -20,7 +20,7 @@ import java.util.concurrent.TimeUnit
 import javax.net.ssl.KeyManagerFactory
 import javax.net.ssl.SSLContext
 import me.zhanghai.android.files.R
-import me.zhanghai.android.files.bridge.BridgeClient
+import me.zhanghai.android.files.bridge.BackgroundConnections
 import me.zhanghai.android.files.bridge.BridgeConfig
 import me.zhanghai.android.files.bridge.BridgeStore
 import okhttp3.MediaType.Companion.toMediaType
@@ -263,7 +263,7 @@ object FolderBridgeKeys {
 
     @Throws(Exception::class)
     private fun requestCertificate(config: BridgeConfig, csr: String): String {
-        val client = BridgeClient(config)
+        val client = BackgroundConnections.automaticClient(config) ?: throw IOException("Connection stopped")
         try {
             val body = JSONObject().put("csr", csr).toString()
                 .toRequestBody("application/json; charset=utf-8".toMediaType())
@@ -280,7 +280,7 @@ object FolderBridgeKeys {
                 return JSONObject(text).getString("cert")
             }
         } finally {
-            client.close()
+            BackgroundConnections.releaseClient(client)
         }
     }
 

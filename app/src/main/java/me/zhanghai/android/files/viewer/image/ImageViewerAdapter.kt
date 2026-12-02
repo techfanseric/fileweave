@@ -12,6 +12,7 @@ import androidx.core.view.isVisible
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.lifecycleScope
 import androidx.recyclerview.widget.RecyclerView
+import androidx.viewpager2.widget.ViewPager2
 import coil.dispose
 import coil.load
 import coil.size.Size
@@ -21,6 +22,8 @@ import com.davemorrissey.labs.subscaleview.SubsamplingScaleImageView.DefaultOnIm
 import java8.nio.file.Path
 import java8.nio.file.attribute.BasicFileAttributes
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import me.zhanghai.android.files.coil.fadeIn
@@ -36,11 +39,13 @@ import me.zhanghai.android.files.ui.SimpleAdapter
 import me.zhanghai.android.files.util.fadeInUnsafe
 import me.zhanghai.android.files.util.fadeOutUnsafe
 import me.zhanghai.android.files.util.layoutInflater
+import me.zhanghai.android.files.util.show
 import me.zhanghai.android.files.util.shortAnimTime
 import kotlin.math.max
 
 class ImageViewerAdapter(
     private val lifecycleOwner: LifecycleOwner,
+    private val openExternally: (Path) -> Unit,
     private val listener: (View) -> Unit
 ) : SimpleAdapter<Path, ImageViewerAdapter.ViewHolder>() {
     override val hasStableIds: Boolean
@@ -48,39 +53,72 @@ class ImageViewerAdapter(
 
     override fun getItemId(position: Int): Long = getItem(position).hashCode().toLong()
 
+    fun canSwipeVertically(pager: ViewPager2): Boolean {
+        if (pager.scrollState != ViewPager2.SCROLL_STATE_IDLE) return false
+        val recycler = pager.getChildAt(0) as RecyclerView
+        val binding = (recycler.findViewHolderForAdapterPosition(pager.currentItem) as? ViewHolder)
+            ?.binding ?: return false
+        return when {
+            binding.image.isVisible -> binding.image.scale <= binding.image.minimumScale * 1.01f
+            binding.largeImage.isVisible -> binding.largeImage.isReady &&
+                binding.largeImage.scale <= binding.largeImage.minScale * 1.01f
+            else -> false
+        }
+    }
+
     override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): ViewHolder =
         ViewHolder(ImageViewerItemBinding.inflate(parent.context.layoutInflater, parent, false))
 
     override fun onBindViewHolder(holder: ViewHolder, position: Int) {
         val path = getItem(position)
         val binding = holder.binding
-        binding.image.setOnPhotoTapListener { view, _, _ -> listener(view) }
+        // A view tap includes the letterboxed area around a portrait/landscape image.
+        binding.image.setOnViewTapListener { view, _, _ -> listener(view) }
         binding.largeImage.setOnClickListener(listener)
-        loadImage(binding, path)
+        loadImage(holder, path)
     }
 
     override fun onViewRecycled(holder: ViewHolder) {
         super.onViewRecycled(holder)
 
         val binding = holder.binding
+        holder.loadTask?.cancel()
+        ++holder.generation
         binding.image.dispose()
         binding.largeImage.recycle()
     }
 
-    private fun loadImage(binding: ImageViewerItemBinding, path: Path) {
+    private fun loadImage(holder: ViewHolder, path: Path) {
+        holder.loadTask?.cancel()
+        val generation = ++holder.generation
+        val binding = holder.binding
+        binding.image.dispose()
+        binding.largeImage.recycle()
         binding.progress.fadeInUnsafe(true)
-        binding.errorText.fadeOutUnsafe()
+        binding.errorPanel.root.isVisible = false
         binding.image.isVisible = false
         binding.largeImage.isVisible = false
-        lifecycleOwner.lifecycleScope.launch {
+        fun report(error: Throwable) {
+            if (holder.generation != generation) return
+            binding.progress.fadeOutUnsafe()
+            binding.image.isVisible = false
+            binding.largeImage.isVisible = false
+            binding.errorPanel.show(
+                error, retry = { loadImage(holder, path) },
+                openExternally = { openExternally(path) }
+            )
+        }
+        holder.loadTask = lifecycleOwner.lifecycleScope.launch {
             val imageInfo = try {
                 withContext(Dispatchers.IO) { path.loadImageInfo() }
+            } catch (error: CancellationException) {
+                throw error
             } catch (e: Exception) {
-                e.printStackTrace()
-                showError(binding, e)
+                report(e)
                 return@launch
             }
-            loadImageWithInfo(binding, path, imageInfo)
+            if (holder.generation != generation) return@launch
+            loadImageWithInfo(binding, path, imageInfo, { holder.generation == generation }, ::report)
         }
     }
 
@@ -98,7 +136,9 @@ class ImageViewerAdapter(
     private fun loadImageWithInfo(
         binding: ImageViewerItemBinding,
         path: Path,
-        imageInfo: ImageInfo
+        imageInfo: ImageInfo,
+        isCurrent: () -> Boolean,
+        reportError: (Throwable) -> Unit
     ) {
         if (!imageInfo.shouldUseLargeImageView) {
             binding.image.apply {
@@ -107,8 +147,8 @@ class ImageViewerAdapter(
                     size(Size.ORIGINAL)
                     fadeIn(context.shortAnimTime)
                     listener(
-                        onSuccess = { _, _ -> binding.progress.fadeOutUnsafe() },
-                        onError = { _, result -> showError(binding, result.throwable) }
+                        onSuccess = { _, _ -> if (isCurrent()) binding.progress.fadeOutUnsafe() },
+                        onError = { _, result -> reportError(result.throwable) }
                     )
                 }
             }
@@ -121,14 +161,14 @@ class ImageViewerAdapter(
                 alpha = 0f
                 setOnImageEventListener(object : DefaultOnImageEventListener() {
                     override fun onReady() {
+                        if (!isCurrent()) return
                         setDoubleTapZoomScale(binding.largeImage.cropScale)
                         binding.progress.fadeOutUnsafe()
                         binding.largeImage.fadeInUnsafe(true)
                     }
 
                     override fun onImageLoadError(e: Exception) {
-                        e.printStackTrace()
-                        showError(binding, e)
+                        reportError(e)
                     }
                 })
                 setImageRestoringSavedState(ImageSource.uri(path.fileProviderUri))
@@ -170,20 +210,15 @@ class ImageViewerAdapter(
             return max(viewWidth.toFloat() / imageWidth, viewHeight.toFloat() / imageHeight)
         }
 
-    private fun showError(binding: ImageViewerItemBinding, throwable: Throwable) {
-        binding.progress.fadeOutUnsafe()
-        binding.errorText.text = throwable.toString()
-        binding.errorText.fadeInUnsafe(true)
-        binding.image.isVisible = false
-        binding.largeImage.isVisible = false
-    }
-
     companion object {
         // @see android.graphics.RecordingCanvas#MAX_BITMAP_SIZE
         private const val MAX_BITMAP_SIZE = 100 * 1024 * 1024
     }
 
-    class ViewHolder(val binding: ImageViewerItemBinding) : RecyclerView.ViewHolder(binding.root)
+    class ViewHolder(val binding: ImageViewerItemBinding) : RecyclerView.ViewHolder(binding.root) {
+        var loadTask: Job? = null
+        var generation: Int = 0
+    }
 
     private class ImageInfo(
         val attributes: BasicFileAttributes,

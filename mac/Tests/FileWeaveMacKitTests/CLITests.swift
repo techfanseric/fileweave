@@ -137,11 +137,11 @@ final class CLITests: XCTestCase {
         XCTAssertThrowsError(try CLIFileOutput.publish(source, to: link))
         XCTAssertFalse(try FileManager.default.contentsOfDirectory(atPath: f.root.path).contains { $0.hasPrefix(".fileweave-download-") })
     }
-    func testInboxAndTranscriptReadsDoNotInitializeOrRewriteTheLibrary() async throws {
+    func testTransferAndTranscriptReadsDoNotInitializeOrRewriteTheLibrary() async throws {
         let f = try CLIFixture(); defer { f.remove() }
-        _ = try await f.runtime.execute(CLIArguments(["inbox", "list"]))
+        _ = try await f.runtime.execute(CLIArguments(["transfers", "list"]))
         _ = try await f.runtime.execute(CLIArguments(["transcripts", "list"]))
-        XCTAssertFalse(FileManager.default.fileExists(atPath: f.root.appendingPathComponent("inbox").path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: f.root.appendingPathComponent("transfer-history.jsonl").path))
         XCTAssertFalse(FileManager.default.fileExists(atPath: f.library.path))
         try FileManager.default.createDirectory(at: f.library.appendingPathComponent("transcripts"), withIntermediateDirectories: true)
         let text = f.library.appendingPathComponent("transcripts/qa.txt")

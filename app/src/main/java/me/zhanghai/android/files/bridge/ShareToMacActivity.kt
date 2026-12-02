@@ -7,12 +7,16 @@ import android.net.Uri
 import android.os.Bundle
 import android.provider.OpenableColumns
 import android.widget.Toast
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.livedata.observeAsState
+import androidx.compose.ui.res.stringResource
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.MutableLiveData
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -20,6 +24,7 @@ import me.zhanghai.android.files.R
 import me.zhanghai.android.files.features.FeatureActivity
 import me.zhanghai.android.files.util.extraPathList
 import me.zhanghai.android.files.provider.common.newInputStream
+import java8.nio.file.Path
 
 /** Selecting the system share target is the send action; no second confirmation. */
 open class ShareToMacActivity : FeatureActivity() {
@@ -31,6 +36,8 @@ open class ShareToMacActivity : FeatureActivity() {
         super.onCreate(savedInstanceState)
         window.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
         transfer = ViewModelProvider(this)[MacShareTransfer::class.java]
+        val internalUpload = fromInternalFile && intent.getBooleanExtra(SendFileActivity.EXTRA_UPLOAD, false)
+        val viewing = fromInternalFile && !internalUpload
         if (fromClipboard) {
             val density = resources.displayMetrics.density
             val row = android.widget.LinearLayout(this).apply {
@@ -53,9 +60,22 @@ open class ShareToMacActivity : FeatureActivity() {
             window.setLayout(android.view.ViewGroup.LayoutParams.MATCH_PARENT, android.view.ViewGroup.LayoutParams.WRAP_CONTENT)
         } else {
             composeScreen {
-                me.zhanghai.android.files.design.FeaturePage(getString(R.string.fw_share_to_mac), { finish() }, busy = true) {
-                    item { me.zhanghai.android.files.design.StatusLine(getString(R.string.fw_share_sending)) }
-                    item { me.zhanghai.android.files.design.PrimaryAction(getString(android.R.string.cancel)) { finish() } }
+                val state by transfer.progress.observeAsState(MacShareTransfer.Progress())
+                val title = stringResource(if (viewing) R.string.fw_bridge_send_action else R.string.fw_share_to_mac)
+                me.zhanghai.android.files.design.FeaturePage(title, { finish() }, busy = state.busy) {
+                    item { me.zhanghai.android.files.design.StatusLine(stringResource(state.status)) }
+                    state.device?.let { device -> item { me.zhanghai.android.files.design.SectionTitle(device) } }
+                    if (state.total > 0) item { me.zhanghai.android.files.design.StatusLine(stringResource(
+                        R.string.fw_share_batch_progress, state.completed, state.total)) }
+                    if (!state.busy) {
+                        if (state.uncertain) {
+                            item { me.zhanghai.android.files.design.PrimaryAction(stringResource(R.string.fw_share_verified_absent)) { transfer.retry() } }
+                            item { me.zhanghai.android.files.design.ContentRow(stringResource(R.string.fw_share_verified_received), onClick = { transfer.skipReceived() }) }
+                        } else item {
+                            me.zhanghai.android.files.design.PrimaryAction(stringResource(R.string.fw_share_retry_remaining)) { transfer.retry() }
+                        }
+                    }
+                    item { me.zhanghai.android.files.design.ContentRow(stringResource(android.R.string.cancel), onClick = { finish() }) }
                 }
             }
         }
@@ -64,7 +84,9 @@ open class ShareToMacActivity : FeatureActivity() {
             finish()
         }
         if (fromInternalFile) {
-            transfer.send(emptyList(), null, intent.extraPathList)
+            val paths = intent.extraPathList
+            if (internalUpload) transfer.send(emptyList(), null, files = paths)
+            else transfer.send(emptyList(), null, paths = paths)
         } else if (!fromClipboard) {
             try {
                 require(intent.action == Intent.ACTION_SEND || intent.action == Intent.ACTION_SEND_MULTIPLE
@@ -108,52 +130,171 @@ class SendClipboardActivity : ShareToMacActivity() {
 
 class SendFileActivity : ShareToMacActivity() {
     override val fromInternalFile = true
+
+    companion object { const val EXTRA_UPLOAD = "fileweave.uploadToMac" }
 }
 
 class MacShareTransfer(application: Application) : AndroidViewModel(application) {
-    val result = MutableLiveData<Int>()
+    data class Progress(val busy: Boolean = true, val completed: Int = 0, val total: Int = 0,
+                        val status: Int = R.string.fw_share_connecting, val uncertain: Boolean = false,
+                        val device: String? = null)
+
+    private sealed interface Input {
+        data class Document(val uri: Uri) : Input
+        data class LocalFile(val path: Path) : Input
+    }
+
+    val result = MutableLiveData<String>()
+    val progress = MutableLiveData(Progress())
     var started = false
         private set
     private var client: BridgeClient? = null
+    private var uploads: List<Input> = emptyList()
+    private var text: String? = null
+    private var paths: List<Path> = emptyList()
+    private var completed = 0
+    private var working = false
+    private var selectionVersion: Long? = null
+    private var selectionFinished = false
 
-    fun send(uris: List<Uri>, text: String?, paths: List<java8.nio.file.Path> = emptyList()) {
+    fun send(uris: List<Uri>, text: String?, paths: List<Path> = emptyList(), files: List<Path> = emptyList()) {
         if (started) return
         started = true
+        uploads = uris.map { Input.Document(it) } + files.map { Input.LocalFile(it) }
+        this.text = text
+        this.paths = paths
+        retry()
+    }
+
+    fun skipReceived() {
+        if (working || progress.value?.uncertain != true || completed >= uploads.size) return
+        completed++
+        if (completed == uploads.size) completeFiles() else retry()
+    }
+
+    fun retry() {
+        if (working) return
+        working = true
         val context = getApplication<Application>()
+        progress.value = Progress(completed = completed, total = uploads.size,
+            device = BridgeConnectionService.stateLiveData.value?.macName?.removeSuffix(".local"))
         viewModelScope.launch {
             try {
-                val config = BridgeStore.read(context)
-                if (config == null) { result.value = R.string.fw_clipboard_not_connected; return@launch }
-                if (uris.isEmpty() && text.isNullOrEmpty() && paths.isEmpty()) {
-                    result.value = R.string.fw_bridge_empty_clipboard; return@launch
+                if (uploads.isEmpty() && text.isNullOrEmpty() && paths.isEmpty()) {
+                    result.value = context.getString(R.string.fw_bridge_empty_clipboard)
+                    return@launch
                 }
-                val bridge = BridgeClient(config).also { client = it }
-                withContext(Dispatchers.IO) {
-                    if (paths.isNotEmpty()) {
-                        me.zhanghai.android.files.folderbridge.PairedShares.select(paths)
-                        withContext(Dispatchers.Main) { me.zhanghai.android.files.folderbridge.PairedShares.ensureStarted(context) }
-                        bridge.highlightSelection()
+                val bridge = connect(context) ?: run { failure(R.string.fw_share_reconnect); return@launch }
+                when {
+                    paths.isNotEmpty() -> showSelection(bridge, context)
+                    uploads.isNotEmpty() -> {
+                        while (completed < uploads.size) {
+                            ensureActive()
+                            update(R.string.fw_share_sending)
+                            withContext(Dispatchers.IO) { uploadItem(bridge, uploads[completed], context) }
+                            completed++
+                        }
+                        completeFiles()
                     }
-                    for (uri in uris) {
-                        ensureActive()
-                        val name = context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
-                            ?.use { if (it.moveToFirst()) it.getString(0) else null } ?: "received-file"
-                        context.contentResolver.openInputStream(uri)!!.use { upload(bridge, name, it) }
-                    }
-                    if (!text.isNullOrEmpty()) {
-                        bridge.sendClipboard(text)
-                        BridgeHistoryStore.add(context, BridgeHistoryStore.Entry.clipboard(outgoing = true, text = text))
+                    else -> {
+                        val message = checkNotNull(text)
+                        withContext(Dispatchers.IO) {
+                            bridge.sendClipboard(message)
+                            runCatching { BridgeHistoryStore.add(context, BridgeHistoryStore.Entry.clipboard(outgoing = true, text = message)) }
+                        }
+                        result.value = context.getString(R.string.fw_bridge_clipboard_sent)
                     }
                 }
-                result.value = if (paths.isNotEmpty()) R.string.fw_selection_shared
-                    else if (uris.isEmpty()) R.string.fw_bridge_clipboard_sent else R.string.fw_bridge_sent
             } catch (error: Exception) {
                 if (error is CancellationException) throw error
-                result.value = R.string.fw_bridge_failure
+                when (error) {
+                    is UnknownUpload -> failure(R.string.fw_share_result_unknown, uncertain = true)
+                    is SourceUnavailable -> failure(R.string.fw_share_source_unavailable)
+                    else -> failure(R.string.fw_bridge_failure)
+                }
             } finally {
                 client?.close(); client = null
+                working = false
             }
         }
+    }
+
+    private suspend fun connect(context: Application): BridgeClient? {
+        repeat(4) { attempt ->
+            if (attempt > 0) delay(1500)
+            val config = BridgeStore.read(context) ?: return null
+            val bridge = BridgeClient(config).also { client = it }
+            try {
+                val name = withContext(Dispatchers.IO) { bridge.sharedMacName() }
+                progress.value = progress.value?.copy(device = name.removeSuffix(".local"))
+                return bridge
+            } catch (error: Exception) {
+                if (error is CancellationException) throw error
+                bridge.close()
+            }
+        }
+        return null
+    }
+
+    private suspend fun showSelection(bridge: BridgeClient, context: Application) {
+        update(R.string.fw_share_opening)
+        val shares = me.zhanghai.android.files.folderbridge.PairedShares
+        selectionVersion = shares.select(paths)
+        shares.ensureStarted(context)
+        val id = withContext(Dispatchers.IO) { bridge.highlightSelection() }
+        if (id != null) repeat(12) {
+            delay(600)
+            val shown = try { withContext(Dispatchers.IO) { bridge.highlightShown(id) } }
+            catch (error: Exception) {
+                if (error is CancellationException) throw error
+                false
+            }
+            if (shown) {
+                selectionFinished = true
+                result.value = context.resources.getQuantityString(R.plurals.fw_share_shown_count, paths.size, paths.size)
+                return
+            }
+        }
+        selectionFinished = true
+        result.value = context.getString(R.string.fw_share_notified)
+    }
+
+    private fun update(label: Int) {
+        progress.value = progress.value?.copy(completed = completed, status = label)
+    }
+
+    private fun failure(label: Int, uncertain: Boolean = false) {
+        if (uploads.isEmpty() && paths.isEmpty()) { result.value = getApplication<Application>().getString(label); return }
+        progress.value = progress.value?.copy(busy = false, completed = completed, status = label, uncertain = uncertain)
+    }
+
+    private fun completeFiles() {
+        val context = getApplication<Application>()
+        result.value = context.resources.getQuantityString(R.plurals.fw_share_saved_count, uploads.size, uploads.size)
+    }
+
+    private class SourceUnavailable : java.io.IOException()
+    private class UnknownUpload : java.io.IOException()
+
+    private fun uploadItem(bridge: BridgeClient, item: Input, context: Application) {
+        val (name, stream) = try {
+            when (item) {
+                is Input.Document -> {
+                    val uri = item.uri
+                    val name = context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+                        ?.use { if (it.moveToFirst()) it.getString(0) else null } ?: "received-file"
+                    name to (context.contentResolver.openInputStream(uri) ?: throw SourceUnavailable())
+                }
+                is Input.LocalFile -> item.path.fileName.toString() to item.path.newInputStream()
+            }
+        } catch (_: Exception) { throw SourceUnavailable() }
+        try {
+            try { upload(bridge, name, stream) }
+            catch (error: BridgeHttpException) {
+                if (error.status == 401 || error.status == 403 || error.status == 404) throw error
+                throw UnknownUpload()
+            } catch (error: java.io.IOException) { throw UnknownUpload() }
+        } finally { runCatching { stream.close() } }
     }
 
     private fun upload(bridge: BridgeClient, name: String, input: java.io.InputStream) {
@@ -164,8 +305,11 @@ class MacShareTransfer(application: Application) : AndroidViewModel(application)
                 input.read(bytes, offset, length).also { if (it > 0) size += it }
         }
         bridge.upload(name, counting)
-        BridgeHistoryStore.add(getApplication(), BridgeHistoryStore.Entry.file(outgoing = true, name = name, size = size))
+        runCatching { BridgeHistoryStore.add(getApplication(), BridgeHistoryStore.Entry.file(outgoing = true, name = name, size = size)) }
     }
 
-    override fun onCleared() { client?.close() }
+    override fun onCleared() {
+        client?.close()
+        if (!selectionFinished) selectionVersion?.let { me.zhanghai.android.files.folderbridge.PairedShares.clearSelection(it) }
+    }
 }

@@ -30,7 +30,8 @@ object ViewOptionsDialog {
         owner.lifecycle.addObserver(observer)
         dialog.setOnDismissListener { owner.lifecycle.removeObserver(observer) }
         var syncing = false
-        val checks = listOf(binding.viewDetails to R.id.action_show_details,
+        val checks = listOf(binding.viewSingleColumn to R.id.action_force_single_column,
+            binding.viewDetails to R.id.action_show_details,
             binding.viewHidden to R.id.action_show_hidden_files,
             binding.sortAscending to R.id.action_sort_order_ascending,
             binding.sortDirectories to R.id.action_sort_directories_first,
@@ -56,7 +57,8 @@ object ViewOptionsDialog {
             }
         }
         spinner(binding.viewMode, listOf(R.id.action_view_list, R.id.action_view_grid,
-            R.id.action_view_compact, R.id.action_view_preview))
+            R.id.action_view_compact, R.id.action_view_extra_compact, R.id.action_view_dense,
+            R.id.action_view_preview))
         spinner(binding.sortField, listOf(R.id.action_sort_by_name, R.id.action_sort_by_type,
             R.id.action_sort_by_size, R.id.action_sort_by_last_modified))
         checks.forEach { (view, id) ->

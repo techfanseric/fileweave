@@ -4,7 +4,6 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
 import android.view.View
-import android.widget.Button
 import android.widget.TextView
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.media3.common.C
@@ -22,9 +21,12 @@ import java.security.MessageDigest
 import java8.nio.file.Path
 import me.zhanghai.android.files.R
 import me.zhanghai.android.files.app.AppActivity
+import me.zhanghai.android.files.databinding.FileViewerErrorActionsBinding
 import me.zhanghai.android.files.file.fileProviderUri
 import me.zhanghai.android.files.util.extraPath
-import me.zhanghai.android.files.util.startActivitySafe
+import me.zhanghai.android.files.util.fileReadFailure
+import me.zhanghai.android.files.util.openFileInAnotherApp
+import me.zhanghai.android.files.util.show
 
 @androidx.media3.common.util.UnstableApi
 open class VideoViewerActivity : AppActivity() {
@@ -36,8 +38,7 @@ open class VideoViewerActivity : AppActivity() {
     private var player: ExoPlayer? = null
     private lateinit var playerView: PlayerView
     private lateinit var gestures: VideoGestureLayout
-    private lateinit var errorView: TextView
-    private lateinit var retryView: Button
+    private lateinit var errorPanel: FileViewerErrorActionsBinding
     private var path: Path? = null
     private var subtitleUri: Uri? = null
     private var repeatVideo = false
@@ -149,7 +150,8 @@ open class VideoViewerActivity : AppActivity() {
         playerView.findViewById<View>(R.id.video_lock).setOnClickListener { applyControlLock(true, true) }
         unlock.setOnClickListener { applyControlLock(false, true) }
         gestures.isControlHit = { event ->
-            if (controlsLocked) gestures.hits(unlock, event)
+            if (isErrorVisible()) gestures.hits(errorPanel.root, event)
+            else if (controlsLocked) gestures.hits(unlock, event)
             else gestures.hits(toolbar, event) || gestures.hits(playerView.findViewById(androidx.media3.ui.R.id.exo_bottom_bar), event)
         }
         gestures.listener = object : VideoGestureLayout.Listener {
@@ -162,6 +164,7 @@ open class VideoViewerActivity : AppActivity() {
                 maxVolume = audio.getStreamMaxVolume(stream).coerceAtLeast(1)
             }
             override fun onStart(kind: VideoGestureLayout.Kind): Boolean {
+                if (isErrorVisible()) return false
                 val p = player ?: return false
                 if (kind == VideoGestureLayout.Kind.SEEK) {
                     if (!p.isCurrentMediaItemSeekable || seekDuration <= 0) return false
@@ -246,24 +249,17 @@ open class VideoViewerActivity : AppActivity() {
             insets
         }
         androidx.core.view.ViewCompat.requestApplyInsets(root)
-        errorView = findViewById(R.id.video_error)
-        retryView = findViewById<Button>(R.id.video_retry).apply {
-            setOnClickListener { saveAndRelease(); initializePlayer() }
-        }
+        errorPanel = FileViewerErrorActionsBinding.bind(findViewById(R.id.errorPanel))
         if (vaultPath == null) {
             toolbar.menu.add(R.string.fw_video_subtitle).setOnMenuItemClickListener {
                 subtitlePicker.launch(arrayOf("text/*", "application/x-subrip", "application/octet-stream"))
                 true
             }
-            toolbar.menu.add(R.string.fw_video_external).setOnMenuItemClickListener {
-                val uri = path?.fileProviderUri ?: intent.data
-                if (uri != null) {
-                    val external = Intent(Intent.ACTION_VIEW).setDataAndType(uri, intent.type ?: "video/*")
-                        .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                    startActivitySafe(Intent.createChooser(external, getString(R.string.fw_video_external))
-                        .putExtra(Intent.EXTRA_EXCLUDE_COMPONENTS, arrayOf(componentName)))
+            alternateVideoSource()?.let { uri ->
+                toolbar.menu.add(R.string.fw_video_external).setOnMenuItemClickListener {
+                    openFileInAnotherApp(uri, intent.type ?: "video/*")
+                    true
                 }
-                true
             }
         }
         toolbar.menu.add(R.string.fw_video_repeat).apply {
@@ -287,10 +283,16 @@ open class VideoViewerActivity : AppActivity() {
 
     override fun onStart() { super.onStart(); initializePlayer() }
 
+    private fun alternateVideoSource(): Uri? =
+        if (vaultPath == null && this !is BridgeVideoActivity) path?.fileProviderUri ?: intent.data
+        else null
+
+    private fun isErrorVisible(): Boolean =
+        ::errorPanel.isInitialized && errorPanel.root.visibility == View.VISIBLE
+
     private fun initializePlayer() {
-        if (player != null || videoUri == null) return
-        errorView.visibility = View.GONE
-        retryView.visibility = View.GONE
+        if (player != null || videoUri == null || !::errorPanel.isInitialized) return
+        errorPanel.root.visibility = View.GONE
         val factory = DataSource.Factory {
             val filePath = path
             if (vaultPath != null) me.zhanghai.android.files.vault.VaultDataSource(vaultPath!!, vaultGeneration)
@@ -335,9 +337,22 @@ open class VideoViewerActivity : AppActivity() {
             p.setAudioAttributes(androidx.media3.common.AudioAttributes.DEFAULT, true)
             p.addListener(object : Player.Listener {
                 override fun onPlayerError(error: PlaybackException) {
-                    errorView.text = getString(R.string.fw_video_error, error.errorCodeName)
-                    errorView.visibility = View.VISIBLE
-                    retryView.visibility = View.VISIBLE
+                    gestures.cancelGesture()
+                    val reason = when (error.errorCode) {
+                        PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED,
+                        PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT -> R.string.fw_file_read_network
+                        PlaybackException.ERROR_CODE_IO_FILE_NOT_FOUND -> R.string.fw_file_read_missing
+                        PlaybackException.ERROR_CODE_IO_NO_PERMISSION -> R.string.fw_file_read_permission
+                        PlaybackException.ERROR_CODE_DECODING_FORMAT_EXCEEDS_CAPABILITIES,
+                        PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED,
+                        PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED -> R.string.fw_file_read_unsupported
+                        else -> fileReadFailure(error)
+                    }
+                    errorPanel.show(java.io.IOException(error.errorCodeName, error), reason,
+                        retry = { saveAndRelease(); initializePlayer() },
+                        openExternally = alternateVideoSource()?.let { uri ->
+                            { openFileInAnotherApp(uri, intent.type ?: "video/*") }
+                        })
                 }
                 override fun onPlaybackStateChanged(state: Int) {
                     if (state == Player.STATE_ENDED) { position = 0; positions.edit().remove(positionKey).apply() }

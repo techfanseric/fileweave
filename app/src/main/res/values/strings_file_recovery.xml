@@ -1,0 +1,61 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="fw_recent_scope_folder_required">Choose at least one folder to include.</string>
+    <string name="fw_file_startup">Open on startup</string>
+    <string-array name="fw_file_startup_entries">
+        <item>Recent files</item>
+        <item>Last local folder</item>
+        <item>Default folder</item>
+    </string-array>
+    <string-array name="fw_file_startup_values" translatable="false">
+        <item>RECENT</item>
+        <item>LAST</item>
+        <item>FOLDER</item>
+    </string-array>
+    <string name="fw_recent_scoped_title">Recent files · %1$s</string>
+    <plurals name="fw_recent_scope_include_count">
+        <item quantity="one">Including %d folder</item>
+        <item quantity="other">Including %d folders</item>
+    </plurals>
+    <plurals name="fw_recent_scope_exclude_count">
+        <item quantity="one">Excluding %d folder</item>
+        <item quantity="other">Excluding %d folders</item>
+    </plurals>
+    <plurals name="fw_recent_select_loaded">
+        <item quantity="one">Select %d loaded item</item>
+        <item quantity="other">Select %d loaded items</item>
+    </plurals>
+    <string name="fw_recent_clear_filters">Clear search and filters</string>
+    <string name="fw_recent_open_downloads">Open Downloads</string>
+    <string name="fw_recent_scope_manage">Manage folders</string>
+    <string name="fw_recent_empty_index_hint">New files may take a moment to appear. Browse Downloads or change which folders appear here.</string>
+    <string name="fw_recent_empty_scoped_hint">There are no indexed files in the current folder scope. Change the scope or browse Downloads.</string>
+    <string name="fw_file_access_needed">File access is needed to show these files.</string>
+    <string name="fw_file_access_grant">Grant file access</string>
+    <string name="fw_file_read_permission">Access to this location was denied.</string>
+    <string name="fw_file_read_missing">The item is no longer at this location.</string>
+    <string name="fw_file_read_network">The remote location is unavailable. Check your connection and try again.</string>
+    <string name="fw_file_read_unsupported">This file format or operation is unsupported here.</string>
+    <string name="fw_file_read_failure">Unable to read this item. Try again or check the source.</string>
+    <string name="fw_file_read_document_failure">Unable to open this PDF. It may be protected or damaged.</string>
+    <string name="fw_file_read_text_too_large">This text file is too large for the built-in editor.</string>
+    <string name="fw_server_connect_failure">Could not connect. Check the server address, port, and sign-in details.</string>
+    <string name="fw_server_connect_permission">The server denied access. Check the sign-in details and share permissions.</string>
+    <string name="fw_server_connect_certificate">The server identity could not be verified. Check its certificate before retrying.</string>
+    <string name="fw_file_read_info">Technical details</string>
+    <string name="fw_file_open_other">Open in another app</string>
+    <string name="fw_file_delete_permanent">Delete permanently</string>
+    <string name="fw_file_delete_permanent_title">This cannot be undone</string>
+    <plurals name="fw_file_delete_completed">
+        <item quantity="one">Permanently deleted %d item</item>
+        <item quantity="other">Permanently deleted %d items</item>
+    </plurals>
+    <string name="fw_file_delete_incomplete">Deleted %1$d of %2$d selected items. Check the remaining items before trying again.</string>
+    <string name="fw_file_delete_stopped">Deletion stopped. Deleted %1$d of %2$d selected items.</string>
+    <string name="fw_vault_export_pending_name">Pending export: %1$s</string>
+    <string name="fw_vault_export_plaintext_hint">A plaintext copy will be saved to the location you selected.</string>
+    <string name="fw_vault_export_unlock_continue">Unlock and export</string>
+    <string name="fw_vault_export_biometric_continue">Use biometrics and export</string>
+    <string name="fw_vault_export_cancel">Cancel export</string>
+    <string name="fw_vault_export_continue">Continue export</string>
+</resources>

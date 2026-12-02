@@ -10,7 +10,7 @@ import android.os.Build
 import android.webkit.WebView
 import jcifs.context.SingletonContext
 import me.zhanghai.android.files.BuildConfig
-import me.zhanghai.android.files.bridge.BridgeConnectionService
+import me.zhanghai.android.files.bridge.BackgroundConnections
 import me.zhanghai.android.files.bridge.bridgeConnectionNotificationTemplate
 import me.zhanghai.android.files.coil.initializeCoil
 import me.zhanghai.android.files.filejob.fileJobNotificationTemplate
@@ -104,16 +104,14 @@ private fun createNotificationChannels() {
                 webDavServerServiceNotificationTemplate.channelTemplate
             ).map { it.create(application) }
         )
-        // 文件夹共享通知已并入 bridge_connection 渠道（见 MacLinkNotification）：
-        // 删除旧渠道，避免应用通知设置里残留一个永远不再使用的开关。
+        // Both kinds of sharing now use the connection channel.
         notificationManager.deleteNotificationChannel("folder_bridge")
+        notificationManager.deleteNotificationChannel("lan_share")
     }
 }
 
 private fun startBridgeConnection() {
-    // 与 Mac 的常驻连接是应用自身的一部分：应用在，连接在。没有任何开关，
-    // 也不需要用户记住「打开连接」这件事。
-    BridgeConnectionService.start(application)
+    BackgroundConnections.initialize()
 }
 
 private fun checkRootAccess() {

@@ -7,9 +7,19 @@ APP_NAME="FileWeave Mac"
 BUNDLE_ID="org.fileweave.mac.dev"
 OUT="$ROOT/build"
 APP="$OUT/$APP_NAME.app"
+VERSION_NAME="$(sed -n "s/^[[:space:]]*versionName '\([^']*\)'.*/\1/p" "$ROOT/../app/build.gradle")"
+[ -n "$VERSION_NAME" ] || { echo "Cannot read FileWeave version."; exit 1; }
+DISPLAY_VERSION="${VERSION_NAME%-dev}"
+BUILD_MARK="$(date -u +%Y%m%dT%H%M%SZ)-$(uuidgen | cut -c1-8)"
+BUILT_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+REVISION="$(git -C "$ROOT" rev-parse --short=10 HEAD)"
+if [ -n "$(git -C "$ROOT" status --porcelain)" ]; then REVISION="$REVISION-dirty"; fi
 
 # Optional SDK override for machines whose newest SDK needs unavailable Xcode plugins.
 SWIFT_ARGS=()
+if [ -n "${FILEWEAVE_SWIFT_JOBS:-}" ]; then
+  SWIFT_ARGS+=(--jobs "$FILEWEAVE_SWIFT_JOBS")
+fi
 if [ -n "${FILEWEAVE_MACOS_SDK:-}" ]; then
   SWIFT_ARGS+=(--sdk "$FILEWEAVE_MACOS_SDK" --build-system native)
 fi
@@ -49,8 +59,45 @@ cp "$ROOT/Resources/transcribe.py" "$APP/Contents/Resources/transcribe.py"
 cp "$ROOT/Resources/setup-asr.sh" "$APP/Contents/Resources/setup-asr.sh"
 chmod +x "$APP/Contents/Resources/setup-asr.sh"
 
-# 注意：bridge.py / pairing.py / .state 不打进 bundle —— BridgeProcess 按
-# 源码树定位它们（见 MacPaths），数据和脚本始终留在仓库 mac/ 目录里。
+# The shipped bridge needs neither the source checkout nor a separately installed Python.
+RUNTIME="$APP/Contents/Resources/BridgeRuntime"
+ARCHIVE_BASE="cpython-3.13.18+20261026"
+ARCH="$(lipo -archs "$BIN")"
+case "$ARCH" in
+    arm64)
+        PYTHON_TARGET="aarch64-apple-darwin"
+        PYTHON_SHA256="8392b6ea51d94391befb2c31ebe75463f045d0b69dfcf5e1bb3234e1f5fa3405"
+        ;;
+    x86_64)
+        PYTHON_TARGET="x86_64-apple-darwin"
+        PYTHON_SHA256="7412c19d896c99431b74a18a5643e110449a7f9590fbab179c3e5ab27b9aa9e3"
+        ;;
+    *) echo "Unsupported bundle architecture: $ARCH"; exit 1 ;;
+esac
+ARCHIVE_NAME="$ARCHIVE_BASE-$PYTHON_TARGET-install_only_stripped.tar.gz"
+ARCHIVE="$OUT/$ARCHIVE_NAME"
+verify_python_archive() {
+    [ "$(shasum -a 256 "$1" | awk '{print $1}')" = "$PYTHON_SHA256" ]
+}
+if [ ! -f "$ARCHIVE" ] || ! verify_python_archive "$ARCHIVE"; then
+    PYTHON_STAGE="$(mktemp "$OUT/.bridge-python.XXXXXX")"
+    trap 'rm -f "$PYTHON_STAGE"' EXIT
+    echo "==> Download pinned Python runtime"
+    curl --fail --silent --show-error --location --retry 2 --connect-timeout 20 \
+        "https://github.com/astral-sh/python-build-standalone/releases/download/20261026/$ARCHIVE_NAME" \
+        --output "$PYTHON_STAGE"
+    verify_python_archive "$PYTHON_STAGE" || { echo "Python runtime checksum does not match."; exit 1; }
+    mv "$PYTHON_STAGE" "$ARCHIVE"
+    trap - EXIT
+fi
+mkdir -p "$RUNTIME"
+tar -xzf "$ARCHIVE" -C "$RUNTIME"
+cp "$ROOT/bridge.py" "$ROOT/pairing.py" "$ROOT/tailnet_discovery.py" "$ROOT/finder_dav.py" "$RUNTIME/"
+"$RUNTIME/python/bin/python3" -B -E "$RUNTIME/bridge.py" --help >/dev/null
+cat > "$APP/Contents/Resources/BuildInfo.json" <<JSON
+{"version":"$VERSION_NAME","build":"$BUILD_MARK","revision":"$REVISION","builtAt":"$BUILT_AT","runtime":"bundled-python-3.13.18"}
+JSON
+
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -64,8 +111,17 @@ cat > "$APP/Contents/Info.plist" <<PLIST
     <key>CFBundleIconFile</key><string>FileWeave.icns</string>
     <key>CFBundleExecutable</key><string>FileWeaveMac</string>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleShortVersionString</key><string>1.0</string>
-    <key>CFBundleVersion</key><string>1</string>
+    <key>CFBundleShortVersionString</key><string>$DISPLAY_VERSION</string>
+    <key>CFBundleVersion</key><string>$(date -u +%Y.%m.%d)</string>
+    <!-- FileWeave verifies the paired phone's TLS fingerprint on Tailnet connections. -->
+    <key>NSAppTransportSecurity</key>
+    <dict>
+        <key>NSExceptionDomains</key>
+        <dict>
+            <key>100.64.0.0/10</key>
+            <dict><key>NSExceptionAllowsInsecureHTTPLoads</key><true/></dict>
+        </dict>
+    </dict>
     <key>LSMinimumSystemVersion</key><string>14.0</string>
     <key>LSUIElement</key><true/>
     <key>NSHighResolutionCapable</key><true/>

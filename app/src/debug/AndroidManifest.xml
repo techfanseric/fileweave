@@ -31,7 +31,11 @@
     <instrumentation android:name="me.zhanghai.android.files.diagnostics.ClipboardFocusInstrumentation" android:targetPackage="${applicationId}" android:label="FileWeave foreground clipboard check" />
     <instrumentation android:name="me.zhanghai.android.files.diagnostics.RecentTrashAuditInstrumentation" android:targetPackage="${applicationId}" android:label="FileWeave read-only recent trash audit" />
     <instrumentation android:name="me.zhanghai.android.files.diagnostics.HistoryDeletionInstrumentation" android:targetPackage="${applicationId}" android:label="FileWeave isolated history deletion check" />
+    <instrumentation android:name="me.zhanghai.android.files.diagnostics.BackgroundConnectionsInstrumentation" android:targetPackage="${applicationId}" android:label="FileWeave background connection lifecycle check" />
+    <instrumentation android:name="me.zhanghai.android.files.diagnostics.HomeStartupInstrumentation" android:targetPackage="${applicationId}" android:label="FileWeave real home startup and audio dock check" />
+    <instrumentation android:name="me.zhanghai.android.files.diagnostics.ImageViewerInstrumentation" android:targetPackage="${applicationId}" android:label="FileWeave photo gestures and immersive checks" />
     <application>
+        <activity android:name="me.zhanghai.android.files.diagnostics.BackgroundConnectionsProbeActivity" android:exported="false" />
         <activity android:name="me.zhanghai.android.files.diagnostics.HistoryDeletionProbeActivity" android:exported="false" />
         <activity android:name="me.zhanghai.android.files.diagnostics.ClipboardProbeActivity" android:exported="false" />
         <activity android:name="me.zhanghai.android.files.diagnostics.RedesignPreviewActivity" android:exported="false" />

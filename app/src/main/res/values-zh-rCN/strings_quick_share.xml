@@ -1,9 +1,11 @@
 <resources>
+    <string name="fw_clipboard_write_failed">无法复制到手机剪贴板。</string>
     <string name="fw_share_to_mac">发送到 Mac</string>
     <string name="fw_share_sending">正在发送到 Mac…</string>
     <string name="fw_send_clipboard_quick">剪贴板发到 Mac</string>
     <string name="fw_server_configure">连接设置</string>
     <string name="fw_transcripts">录音转录</string>
+    <string name="fw_audio_read_transcript">查看转录</string>
     <string name="fw_transcripts_empty">Mac 完成转录后会自动保存到这里，离线也能查看。</string>
     <string name="fw_screen_captures">截图与录屏</string>
     <string name="fw_recordings_browse">查看录音</string>

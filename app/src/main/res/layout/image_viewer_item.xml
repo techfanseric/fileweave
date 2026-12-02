@@ -19,15 +19,6 @@
         android:visibility="gone"
         style="@style/Widget.AppCompat.ProgressBar" />
 
-    <TextView
-        android:id="@+id/errorText"
-        android:layout_width="wrap_content"
-        android:layout_height="wrap_content"
-        android:layout_gravity="center"
-        android:gravity="center_horizontal"
-        android:textAppearance="@style/TextAppearance.AppCompat.Title"
-        android:visibility="gone" />
-
     <com.github.chrisbanes.photoview.PhotoView
         android:id="@+id/image"
         android:layout_width="match_parent"
@@ -39,4 +30,5 @@
         android:layout_width="match_parent"
         android:layout_height="match_parent"
         android:visibility="gone" />
+    <include android:id="@+id/errorPanel" layout="@layout/file_viewer_error_actions" />
 </FrameLayout>

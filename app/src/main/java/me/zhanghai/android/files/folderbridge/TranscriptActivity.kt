@@ -10,7 +10,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import me.zhanghai.android.files.design.*
-import android.content.Context
 import android.os.Bundle
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.Dispatchers
@@ -18,47 +17,27 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import me.zhanghai.android.files.R
 import me.zhanghai.android.files.features.FeatureActivity
-import org.json.JSONObject
-import java.io.File
-import java.security.MessageDigest
-
-object TranscriptStore {
-    private fun directory(context: Context) = File(context.filesDir, "transcripts").apply { mkdirs() }
-
-    @Synchronized fun save(context: Context, path: String, text: String) {
-        val name = MessageDigest.getInstance("SHA-256").digest(path.toByteArray())
-            .joinToString("") { "%02x".format(it) }
-        val file = android.util.AtomicFile(File(directory(context), "$name.json"))
-        val stream = file.startWrite()
-        try {
-            stream.write(JSONObject().put("path", path).put("text", text).toString().toByteArray())
-            file.finishWrite(stream)
-        } catch (error: Exception) { file.failWrite(stream); throw error }
-    }
-
-    @Synchronized fun list(context: Context): List<Pair<String, String>> =
-        directory(context).listFiles().orEmpty().filter { it.extension == "json" }
-            .sortedByDescending { it.lastModified() }.mapNotNull {
-                try { JSONObject(it.readText()).let { obj -> obj.getString("path") to obj.getString("text") } }
-                catch (_: Exception) { null }
-            }
-}
 
 class TranscriptActivity : FeatureActivity() {
-    private var selected by mutableStateOf<Pair<String, String>?>(null)
-    private var entries by mutableStateOf<List<Pair<String, String>>?>(null)
+    private var selected by mutableStateOf<SavedTranscript?>(null)
+    private var entries by mutableStateOf<List<SavedTranscript>?>(null)
+    private val directKey get() = intent.getStringExtra(EXTRA_TRANSCRIPT)
+
+    private fun goBack() {
+        if (directKey != null || selected == null) finish() else selected = null
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
         composeScreen {
-            BackHandler(selected != null) { selected = null }
+            BackHandler(selected != null) { goBack() }
             val current = selected
-            FeaturePage(current?.first ?: getString(R.string.fw_transcripts), { if (current == null) finish() else selected = null }, busy = entries == null) {
-                if (current != null) item { SelectionContainer { Text(current.second, Modifier.padding(24.dp), style = MaterialTheme.typography.bodyLarge) } }
+            FeaturePage(current?.path ?: getString(R.string.fw_transcripts), ::goBack, busy = entries == null && current == null) {
+                if (current != null) item { SelectionContainer { Text(current.text, Modifier.padding(24.dp), style = MaterialTheme.typography.bodyLarge) } }
                 else if (entries?.isEmpty() == true) item { EmptyContent(getString(R.string.fw_transcripts_empty), getString(R.string.fw_redesign_transcript_hint), R.drawable.text_file_icon_white_24dp) }
-                else items(entries.orEmpty(), key = { it.first }) { entry ->
-                    ContentRow(entry.first.substringAfterLast('/'), entry.first, R.drawable.text_file_icon_white_24dp, onClick = { selected = entry })
+                else items(entries.orEmpty(), key = { it.key }) { entry ->
+                    ContentRow(entry.path.substringAfterLast('/'), entry.path, R.drawable.text_file_icon_white_24dp, onClick = { selected = entry })
                 }
             }
         }
@@ -66,6 +45,16 @@ class TranscriptActivity : FeatureActivity() {
 
     override fun onResume() {
         super.onResume()
-        lifecycleScope.launch { entries = withContext(Dispatchers.IO) { TranscriptStore.list(this@TranscriptActivity) } }
+        lifecycleScope.launch {
+            val key = directKey
+            if (key == null) {
+                entries = withContext(Dispatchers.IO) { TranscriptStore.list(this@TranscriptActivity) }
+            } else {
+                selected = withContext(Dispatchers.IO) { TranscriptStore.read(this@TranscriptActivity, key) }
+                if (selected == null) finish()
+            }
+        }
     }
+
+    companion object { const val EXTRA_TRANSCRIPT = "transcriptKey" }
 }

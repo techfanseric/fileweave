@@ -19,9 +19,38 @@ class FileListLayoutTest {
     @Test
     fun compactListFitsMoreColumnsWithoutChangingStoredViewOrdinals() {
         assertEquals(3, FileListLayout.spanCount(FileViewType.COMPACT, 840f, 1f))
+        assertEquals(3, FileListLayout.spanCount(FileViewType.EXTRA_COMPACT, 840f, 1f))
+        assertEquals(3, FileListLayout.spanCount(FileViewType.DENSE, 840f, 1f))
         assertEquals(1, FileListLayout.spanCount(FileViewType.COMPACT, 360f, 1f))
         assertEquals(0, FileViewType.LIST.ordinal)
         assertEquals(1, FileViewType.GRID.ordinal)
+        assertEquals(2, FileViewType.COMPACT.ordinal)
+        assertEquals(3, FileViewType.PREVIEW.ordinal)
+    }
+
+    @Test
+    fun listDensityKeepsNamesPrimaryAndUsesConsistentHeightSteps() {
+        val styles = listOf(
+            FileListLayout.itemStyle(FileViewType.LIST),
+            FileListLayout.itemStyle(FileViewType.COMPACT),
+            FileListLayout.itemStyle(FileViewType.EXTRA_COMPACT),
+            FileListLayout.itemStyle(FileViewType.DENSE)
+        )
+        assertEquals(listOf(68, 64, 56, 48), styles.map { it.minimumHeightDp })
+        styles.forEach { style ->
+            assertTrue(style.nameTextSp > style.detailsTextSp)
+            assertTrue(style.detailsTextSp > style.pathTextSp)
+            assertEquals(0, style.minimumHeightDp % 4)
+            assertEquals(0, style.verticalPaddingDp % 4)
+        }
+    }
+
+    @Test
+    fun wideListCanBeForcedToOneColumnWithoutChangingGridOrPreview() {
+        assertEquals(1, FileListLayout.spanCount(FileViewType.LIST, 840f, 1f, true))
+        assertEquals(1, FileListLayout.spanCount(FileViewType.DENSE, 840f, 1f, true))
+        assertEquals(4, FileListLayout.spanCount(FileViewType.GRID, 840f, 1f, true))
+        assertEquals(1, FileListLayout.spanCount(FileViewType.PREVIEW, 840f, 1f, true))
     }
 
     @Test

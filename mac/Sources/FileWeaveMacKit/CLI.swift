@@ -40,7 +40,7 @@ struct CLIArguments {
         .init(name: "recordings restore", description: L("将手机录音恢复到原位置，不覆盖文件。"), options: ["--id"], required: ["--id"], writes: true),
         .init(name: "clipboard get", description: L("读取最近收到的手机文本，或当前 Mac 剪贴板。"), options: ["--source"]),
         .init(name: "clipboard set", description: L("从 UTF-8 文件或标准输入发送文本到指定剪贴板。"), options: ["--input", "--to"], required: ["--input"], writes: true),
-        .init(name: "inbox list", description: L("列出 Mac 收件箱的持久副本。")),
+        .init(name: "transfers list", description: L("列出传送历史，不读取文件内容。")),
         .init(name: "transcripts list", description: L("列出 Mac 已有转录，不启动识别或摘要。")),
         .init(name: "transcripts read", description: L("读取已有转录文本及摘要。"), options: ["--id"], required: ["--id"])
     ] }
@@ -149,11 +149,15 @@ struct CLIRuntime {
     func execute(_ options: CLIArguments) async throws -> [String: Any] {
         switch options.command {
         case "help", "capabilities": return Self.capabilities()
-        case "version": return ["name": "fileweave", "cliVersion": "1.0.0", "schemaVersion": 1]
+        case "version":
+            let build = FileWeaveBuild.current
+            return ["name": "fileweave", "cliVersion": "1.0.0", "schemaVersion": 1,
+                    "appVersion": build.version, "build": build.build, "revision": build.revision,
+                    "builtAt": build.builtAt, "bridgeRuntime": build.runtime]
         case "devices": return ["items": try records().map { ["id": $0.id, "name": $0.name, "hasFolderCertificate": $0.folderFp != nil] as [String: Any] }]
         case "status":
             var result: [String: Any] = ["pairedDevices": try records().count,
-                "paths": ["state": state.path, "inbox": state.appendingPathComponent("inbox").path, "library": library.path]]
+                "paths": ["state": state.path, "downloads": MacPaths.downloads.path, "library": library.path]]
             do { _ = try await json(macEndpoint(), "/v1/status", options: options); result["macBridge"] = ["reachable": true] }
             catch { result["macBridge"] = ["reachable": false, "reason": (error as? CLIError)?.code ?? "network_error", "networkCode": (error as NSError).code] }
             do {
@@ -161,7 +165,7 @@ struct CLIRuntime {
                 result["phone"] = ["connected": true, "device": Self.device(record), "status": status]
             } catch let error as CLIError { result["phone"] = ["connected": false, "reason": error.code] }
             return result
-        case "inbox list": return try inbox()
+        case "transfers list": return try transfers()
         case "transcripts list", "transcripts read": return try transcripts(options)
         case "clipboard get":
             let endpoint = try macEndpoint()
@@ -264,16 +268,18 @@ struct CLIRuntime {
         }
         return ["device": device, "output": destination.path, "bytes": size]
     }
-    private func inbox() throws -> [String: Any] {
-        let root = state.appendingPathComponent("inbox")
-        guard FileManager.default.fileExists(atPath: root.path) else { return ["items": []] }
-        let urls = try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey], options: [.skipsHiddenFiles])
-        let items: [[String: Any]] = try urls.sorted { $0.lastPathComponent < $1.lastPathComponent }.compactMap {
-            let value = try $0.resourceValues(forKeys: [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey])
-            guard value.isSymbolicLink != true, value.isRegularFile == true || value.isDirectory == true else { return nil }
-            return ["name": $0.lastPathComponent, "path": $0.path, "directory": value.isDirectory == true, "size": value.fileSize ?? 0, "modifiedAt": value.contentModificationDate?.timeIntervalSince1970 ?? 0]
-        }
-        return ["path": root.path, "items": items]
+    private func transfers() throws -> [String: Any] {
+        let path = state.appendingPathComponent("transfer-history.jsonl")
+        guard FileManager.default.fileExists(atPath: path.path) else { return ["items": []] }
+        let decoder = JSONDecoder()
+        let text = String(decoding: try Self.readBounded(path, limit: 4 * 1024 * 1024), as: UTF8.self)
+        let entries = text.split(separator: "\n").suffix(100).compactMap {
+            try? decoder.decode(TransferHistoryEntry.self, from: Data($0.utf8))
+        }.reversed()
+        return ["items": entries.map {
+            ["id": $0.id, "time": $0.time, "name": $0.name, "path": $0.path as Any? ?? NSNull(),
+             "status": $0.status, "source": $0.source] as [String: Any]
+        }]
     }
     private func transcripts(_ options: CLIArguments) throws -> [String: Any] {
         let path = library.appendingPathComponent("library.json")

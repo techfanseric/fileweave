@@ -9,12 +9,14 @@ import android.view.MenuItem
 import android.view.View
 import android.view.ViewGroup
 import android.widget.Button
+import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.isVisible
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.google.android.material.appbar.MaterialToolbar
@@ -24,8 +26,12 @@ import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import me.zhanghai.android.files.R
 import me.zhanghai.android.files.app.AppActivity
+import me.zhanghai.android.files.databinding.FileViewerErrorActionsBinding
 import me.zhanghai.android.files.file.fileProviderUri
 import me.zhanghai.android.files.util.extraPath
+import me.zhanghai.android.files.util.fileReadFailure
+import me.zhanghai.android.files.util.openFileInAnotherApp
+import me.zhanghai.android.files.util.show
 
 class PdfViewerActivity : AppActivity() {
     private val executor = ThreadPoolExecutor(1, 1, 0, TimeUnit.SECONDS, LinkedBlockingQueue())
@@ -40,12 +46,15 @@ class PdfViewerActivity : AppActivity() {
     private lateinit var previous: Button
     private lateinit var next: Button
     private lateinit var modeItem: MenuItem
+    private lateinit var path: java8.nio.file.Path
+    private lateinit var errorPanel: FileViewerErrorActionsBinding
+    private var documentGeneration = 0
     private val pageHeights = mutableMapOf<Int, Int>()
     private fun dp(value: Int) = (value * resources.displayMetrics.density + .5f).toInt()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val path = intent.extraPath ?: run { finish(); return }
+        path = intent.extraPath ?: run { finish(); return }
         pageIndex = savedInstanceState?.getInt("page") ?: 0
         continuous = savedInstanceState?.getBoolean("continuous") ?: true
         val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
@@ -85,7 +94,11 @@ class PdfViewerActivity : AppActivity() {
             })
         }
         root.addView(toolbar, LinearLayout.LayoutParams(-1, dp(56)))
-        root.addView(list, LinearLayout.LayoutParams(-1, 0, 1f))
+        val content = FrameLayout(this).apply {
+            addView(list, FrameLayout.LayoutParams(-1, -1))
+        }
+        errorPanel = FileViewerErrorActionsBinding.inflate(layoutInflater, content, true)
+        root.addView(content, LinearLayout.LayoutParams(-1, 0, 1f))
         root.addView(bar, LinearLayout.LayoutParams(-1, -2))
         WindowCompat.setDecorFitsSystemWindows(window, false)
         ViewCompat.setOnApplyWindowInsetsListener(root) { _, insets ->
@@ -95,6 +108,17 @@ class PdfViewerActivity : AppActivity() {
         }
         setContentView(root)
         ViewCompat.requestApplyInsets(root)
+        loadDocument()
+    }
+
+    private fun loadDocument() {
+        val generation = ++documentGeneration
+        val requestedPage = pageIndex
+        pageCount = 0
+        pageHeights.clear()
+        adapter.notifyDataSetChanged()
+        list.isVisible = false
+        errorPanel.root.isVisible = false
         updateControls()
         executor.execute {
             try {
@@ -103,17 +127,28 @@ class PdfViewerActivity : AppActivity() {
                 }
                 require(count > 0)
                 runOnUiThread {
-                    if (destroyed) return@runOnUiThread
+                    if (destroyed || documentGeneration != generation) return@runOnUiThread
                     pageCount = count
-                    pageIndex = pageIndex.coerceIn(0, count - 1)
+                    pageIndex = requestedPage.coerceIn(0, count - 1)
+                    list.isVisible = true
                     adapter.notifyDataSetChanged()
                     if (continuous) layout.scrollToPositionWithOffset(pageIndex, 0)
                     updateControls()
                 }
-            } catch (_: Exception) {
-                runOnUiThread { if (!destroyed) status.setText(R.string.fw_document_error) }
+            } catch (error: Exception) {
+                runOnUiThread { if (!destroyed && documentGeneration == generation) showReadError(error) }
             }
         }
+    }
+
+    private fun showReadError(error: Throwable) {
+        list.isVisible = false
+        val reason = if (error is SecurityException) R.string.fw_file_read_document_failure
+            else fileReadFailure(error, R.string.fw_file_read_document_failure)
+        errorPanel.show(error, reason,
+            retry = ::loadDocument,
+            openExternally = { openFileInAnotherApp(path.fileProviderUri, "application/pdf") })
+        updateControls()
     }
 
     private fun switchMode() {
@@ -137,11 +172,14 @@ class PdfViewerActivity : AppActivity() {
     }
 
     private fun updateControls() {
+        val readable = pageCount > 0 && !errorPanel.root.isVisible
+        modeItem.isEnabled = readable
         modeItem.setTitle(if (continuous) R.string.fw_document_single_mode else R.string.fw_document_continuous_mode)
-        previous.visibility = if (continuous) View.GONE else View.VISIBLE
-        next.visibility = if (continuous) View.GONE else View.VISIBLE
+        previous.isVisible = readable && !continuous
+        next.isVisible = readable && !continuous
         previous.isEnabled = pageIndex > 0
         next.isEnabled = pageIndex + 1 < pageCount
+        status.isVisible = !errorPanel.root.isVisible
         if (pageCount == 0) status.setText(R.string.fw_document_loading)
         else status.text = getString(R.string.fw_document_page, pageIndex + 1, pageCount)
     }
@@ -179,7 +217,7 @@ class PdfViewerActivity : AppActivity() {
             val params = holder.image.layoutParams
             params.height = pageHeights[index] ?: (width * 1.414f).toInt().coerceAtLeast(1)
             holder.image.layoutParams = params
-            val path = intent.extraPath ?: return
+            val generation = documentGeneration
             holder.task = executor.submit {
                 var result: Bitmap? = null
                 try {
@@ -203,14 +241,20 @@ class PdfViewerActivity : AppActivity() {
                     val bitmap = output.second
                     result = null
                     runOnUiThread {
-                        if (destroyed || holder.bindId != id) { bitmap.recycle(); return@runOnUiThread }
+                        if (destroyed || documentGeneration != generation || holder.bindId != id) {
+                            bitmap.recycle()
+                            return@runOnUiThread
+                        }
                         pageHeights[index] = output.first
                         holder.image.layoutParams = holder.image.layoutParams.apply { height = output.first }
                         holder.bitmap = bitmap
                         holder.image.setImageBitmap(bitmap)
                     }
-                } catch (_: Exception) {
-                    runOnUiThread { if (!destroyed && holder.bindId == id) status.setText(R.string.fw_document_error) }
+                } catch (error: Exception) {
+                    runOnUiThread {
+                        if (!destroyed && documentGeneration == generation && holder.bindId == id &&
+                            index == pageIndex) showReadError(error)
+                    }
                 } finally { result?.recycle() }
             }
         }
@@ -224,7 +268,7 @@ class PdfViewerActivity : AppActivity() {
     }
     override fun onDestroy() {
         destroyed = true
-        list.adapter = null
+        if (::list.isInitialized) list.adapter = null
         executor.shutdownNow()
         super.onDestroy()
     }

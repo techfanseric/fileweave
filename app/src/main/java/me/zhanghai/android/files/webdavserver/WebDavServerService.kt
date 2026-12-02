@@ -8,6 +8,7 @@ import androidx.annotation.WorkerThread
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.LiveData
 import androidx.lifecycle.MutableLiveData
+import me.zhanghai.android.files.R
 import me.zhanghai.android.files.compat.mainExecutorCompat
 import me.zhanghai.android.files.settings.Settings
 import me.zhanghai.android.files.util.WakeWifiLock
@@ -19,8 +20,7 @@ import java.util.concurrent.Executors
  * WebDAV 服务器的前台服务，结构与上游 FtpServerService 一一对应：状态机（STARTING/
  * RUNNING/STOPPING/STOPPED）+ 单线程执行器串行启停 + WakeWifiLock 保活 + 常驻通知。
  *
- * 与 FTP 服务器不同的一点：匿名模式默认关闭（FTP 上游默认匿名开启），因为 WebDAV 的
- * 使用场景通常是“把手机当网络磁盘挂载”，凭据是预期内的默认行为。
+ * 新配置默认使用鉴权与只读权限。
  */
 class WebDavServerService : Service() {
     private var state = State.STOPPED
@@ -103,6 +103,10 @@ class WebDavServerService : Service() {
         } else {
             username = Settings.WEBDAV_SERVER_USERNAME.valueCompat
             password = Settings.WEBDAV_SERVER_PASSWORD.valueCompat
+            if (password.isEmpty()) {
+                mainExecutorCompat.execute { onStartError(IllegalStateException(getString(R.string.fw_phone_server_password_required))) }
+                return
+            }
         }
         val port = Settings.WEBDAV_SERVER_PORT.valueCompat
         val homeDirectory = Settings.WEBDAV_SERVER_HOME_DIRECTORY.valueCompat

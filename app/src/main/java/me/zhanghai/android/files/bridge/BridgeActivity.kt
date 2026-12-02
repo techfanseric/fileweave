@@ -90,7 +90,7 @@ class BridgeActivity : FeatureActivity() {
             FeaturePage(stringResource(R.string.fw_bridge_title), { finish() }, busy = busy,
                 actions = buildList {
                     add(PageAction(stringResource(R.string.fw_redesign_all_history)) { startActivity(Intent(this@BridgeActivity, TransfersActivity::class.java)) })
-                    if (shares.selectionVersion != 0L) add(PageAction(stringResource(R.string.fw_clear_shared_selection)) { shares.clearSelection() })
+                    if (shares.hasSelection) add(PageAction(stringResource(R.string.fw_clear_shared_selection)) { shares.clearSelection() })
                 }) {
                 item { StatusLine(when {
                     state.connected -> getString(R.string.fw_bridge_connection_connected, state.macName.orEmpty())
@@ -98,6 +98,7 @@ class BridgeActivity : FeatureActivity() {
                     state.phase == BridgeConnectionService.Phase.RETRYING -> getString(R.string.fw_bridge_connection_retrying)
                     else -> getString(R.string.fw_bridge_connection_finding)
                 }) }
+                macPairingItems(state)
                 item { PrimaryAction(stringResource(R.string.fw_bridge_send_file), enabled = state.connected && !busy) { picker.launch(arrayOf("*/*")) } }
                 item { SectionTitle(stringResource(R.string.fw_bridge_history_shared_title)) }
                 if (state.files.isEmpty()) item {

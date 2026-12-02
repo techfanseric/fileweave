@@ -24,21 +24,25 @@ object AutomaticClipboard {
             for (text in pending) {
                 if (text == lastSent || text == lastMacText) continue
                 val config = BridgeStore.read(application) ?: continue
-                val bridge = BridgeClient(config)
+                val bridge = BackgroundConnections.automaticClient(config) ?: continue
                 try { bridge.sendClipboard(text); lastSent = text }
                 catch (_: Exception) { /* A later explicit copy retries; never replay stale clips. */ }
-                finally { bridge.close() }
+                finally { BackgroundConnections.releaseClient(bridge) }
             }
         }
     }
     fun copied(text: String) {
-        if (text.isEmpty() || text.toByteArray().size > LIMIT ||
+        if (!BackgroundConnections.active || text.isEmpty() || text.toByteArray().size > LIMIT ||
             BridgeConnectionService.stateLiveData.value?.connected != true) return
         pending.trySend(text)
     }
     fun receive(context: Context, text: String) {
-        require(text.toByteArray().size <= LIMIT)
         if (text == lastMacText || text == lastSent) { lastMacText = text; return }
+        writeFromMac(context, text)
+    }
+
+    fun writeFromMac(context: Context, text: String) {
+        require(text.toByteArray().size <= LIMIT)
         context.getSystemService(ClipboardManager::class.java)
             .setPrimaryClip(ClipData.newPlainText(REMOTE_LABEL, text))
         lastMacText = text

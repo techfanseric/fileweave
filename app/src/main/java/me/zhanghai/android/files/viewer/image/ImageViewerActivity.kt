@@ -31,11 +31,13 @@ class ImageViewerActivity : AppActivity() {
 
     companion object {
         private val EXTRA_POSITION = "${ImageViewerActivity::class.java.name}.extra.POSITION"
+        internal val EXTRA_LOAD_SIBLINGS = "${ImageViewerActivity::class.java.name}.extra.LOAD_SIBLINGS"
 
-        fun putExtras(intent: Intent, paths: List<Path>, position: Int) {
+        fun putExtras(intent: Intent, paths: List<Path>, position: Int, loadSiblings: Boolean = false) {
             // All extra put here must be framework classes, or we may crash the resolver activity.
             intent.extraPathList = paths
             intent.putExtra(EXTRA_POSITION, position)
+            intent.putExtra(EXTRA_LOAD_SIBLINGS, loadSiblings)
         }
     }
 }

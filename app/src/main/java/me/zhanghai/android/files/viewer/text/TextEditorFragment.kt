@@ -19,6 +19,7 @@ import android.view.ViewGroup
 import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.children
+import androidx.core.view.isVisible
 import androidx.core.widget.doAfterTextChanged
 import androidx.fragment.app.Fragment
 import androidx.lifecycle.lifecycleScope
@@ -27,6 +28,7 @@ import kotlinx.coroutines.launch
 import kotlinx.parcelize.Parcelize
 import me.zhanghai.android.files.R
 import me.zhanghai.android.files.databinding.TextEditorFragmentBinding
+import me.zhanghai.android.files.file.fileProviderUri
 import me.zhanghai.android.files.ui.ThemedFastScroller
 import me.zhanghai.android.files.util.ActionState
 import me.zhanghai.android.files.util.DataState
@@ -36,7 +38,10 @@ import me.zhanghai.android.files.util.args
 import me.zhanghai.android.files.util.extraPath
 import me.zhanghai.android.files.util.fadeInUnsafe
 import me.zhanghai.android.files.util.fadeOutUnsafe
+import me.zhanghai.android.files.util.fileReadFailure
 import me.zhanghai.android.files.util.isReady
+import me.zhanghai.android.files.util.openFileInAnotherApp
+import me.zhanghai.android.files.util.show
 import me.zhanghai.android.files.util.showToast
 import me.zhanghai.android.files.util.viewModels
 import java.nio.charset.Charset
@@ -240,23 +245,26 @@ class TextEditorFragment : Fragment(), ConfirmReloadDialogFragment.Listener,
         when (state) {
             is DataState.Loading -> {
                 binding.progress.fadeInUnsafe()
-                binding.errorText.fadeOutUnsafe()
+                binding.errorPanel.root.isVisible = false
                 binding.textEdit.fadeOutUnsafe()
             }
             is DataState.Success -> {
                 binding.progress.fadeOutUnsafe()
-                binding.errorText.fadeOutUnsafe()
+                binding.errorPanel.root.isVisible = false
                 binding.textEdit.fadeInUnsafe()
                 if (!viewModel.isTextChanged.value) {
                     setText(state.data)
                 }
             }
             is DataState.Error -> {
-                state.throwable.printStackTrace()
                 binding.progress.fadeOutUnsafe()
-                binding.errorText.fadeInUnsafe()
-                binding.errorText.text = state.throwable.toString()
                 binding.textEdit.fadeOutUnsafe()
+                val reason = if (state.throwable is TextEditorSizeLimitException) {
+                    R.string.fw_file_read_text_too_large
+                } else fileReadFailure(state.throwable)
+                binding.errorPanel.show(state.throwable, reason, retry = ::onReload, openExternally = {
+                    requireActivity().openFileInAnotherApp(argsFile.fileProviderUri, args.intent.type ?: "text/plain")
+                })
             }
         }
     }

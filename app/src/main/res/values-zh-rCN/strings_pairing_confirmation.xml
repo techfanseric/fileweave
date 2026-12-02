@@ -1,0 +1,9 @@
+<resources>
+    <string name="fw_pair_compare">请在 Mac 上核对显示的代码与这里完全一致。</string>
+    <string name="fw_pair_confirm">两端核对码一致</string>
+    <string name="fw_pair_waiting_approval">正在等待 Mac 批准…</string>
+    <string name="fw_pair_choose">与这台 Mac 配对</string>
+    <string name="fw_pair_expired">配对已过期，请选择 Mac 重试。</string>
+    <string name="fw_pair_declined">Mac 拒绝了这次配对请求。</string>
+    <string name="fw_pair_failed">无法开始配对，请检查 Mac 连接后重试。</string>
+</resources>

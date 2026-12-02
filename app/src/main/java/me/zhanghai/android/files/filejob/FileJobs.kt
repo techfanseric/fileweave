@@ -941,14 +941,35 @@ private fun FileJob.create(path: Path, createDirectory: Boolean) {
 }
 
 class DeleteFileJob(private val paths: List<Path>) : FileJob() {
-    @Throws(IOException::class)
     override fun run() {
-        val scanInfo = scan(paths, R.plurals.file_job_delete_scan_notification_title_format)
-        val transferInfo = TransferInfo(scanInfo, null)
-        val actionAllInfo = ActionAllInfo()
-        for (path in paths) {
-            deleteRecursively(path, transferInfo, actionAllInfo)
-            throwIfInterrupted()
+        val requested = paths.toHashSet()
+        val deleted = mutableSetOf<Path>()
+        var stopped = false
+        try {
+            val scanInfo = scan(paths, R.plurals.file_job_delete_scan_notification_title_format)
+            val transferInfo = TransferInfo(scanInfo, null)
+            val actionAllInfo = ActionAllInfo()
+            for (path in paths) {
+                if (path in deleted) continue
+                deleteRecursively(path, transferInfo, actionAllInfo) { removed ->
+                    if (removed in requested) deleted.add(removed)
+                }
+                throwIfInterrupted()
+            }
+        } catch (_: InterruptedIOException) {
+            stopped = true
+        } catch (error: IOException) {
+            error.printStackTrace()
+        }
+        if (paths.isNotEmpty()) {
+            val completed = deleted.size
+            val message = when {
+                completed == paths.size ->
+                    getQuantityString(R.plurals.fw_file_delete_completed, completed, completed)
+                stopped -> getString(R.string.fw_file_delete_stopped, completed, paths.size)
+                else -> getString(R.string.fw_file_delete_incomplete, completed, paths.size)
+            }
+            showToast(message, Toast.LENGTH_LONG)
         }
     }
 
@@ -956,12 +977,13 @@ class DeleteFileJob(private val paths: List<Path>) : FileJob() {
     private fun deleteRecursively(
         path: Path,
         transferInfo: TransferInfo,
-        actionAllInfo: ActionAllInfo
+        actionAllInfo: ActionAllInfo,
+        onDeleted: (Path) -> Unit
     ) {
         Files.walkFileTree(path, object : SimpleFileVisitor<Path>() {
             @Throws(IOException::class)
             override fun visitFile(file: Path, attributes: BasicFileAttributes): FileVisitResult {
-                delete(file, transferInfo, actionAllInfo)
+                if (delete(file, transferInfo, actionAllInfo)) onDeleted(file)
                 throwIfInterrupted()
                 return FileVisitResult.CONTINUE
             }
@@ -981,7 +1003,7 @@ class DeleteFileJob(private val paths: List<Path>) : FileJob() {
                 if (exception != null) {
                     throw exception
                 }
-                delete(directory, transferInfo, actionAllInfo)
+                if (delete(directory, transferInfo, actionAllInfo)) onDeleted(directory)
                 throwIfInterrupted()
                 return FileVisitResult.CONTINUE
             }
@@ -990,7 +1012,7 @@ class DeleteFileJob(private val paths: List<Path>) : FileJob() {
 }
 
 @Throws(IOException::class)
-private fun FileJob.delete(path: Path, transferInfo: TransferInfo?, actionAllInfo: ActionAllInfo) {
+private fun FileJob.delete(path: Path, transferInfo: TransferInfo?, actionAllInfo: ActionAllInfo): Boolean {
     var retry: Boolean
     do {
         retry = false
@@ -1009,7 +1031,7 @@ private fun FileJob.delete(path: Path, transferInfo: TransferInfo?, actionAllInf
                     transferInfo.skipFileIgnoringSize()
                     postDeleteNotification(transferInfo, path)
                 }
-                return
+                return false
             }
             if (e is UserActionRequiredException) {
                 val result = showUserAction(e)
@@ -1042,20 +1064,21 @@ private fun FileJob.delete(path: Path, transferInfo: TransferInfo?, actionAllInf
                         transferInfo.skipFileIgnoringSize()
                         postDeleteNotification(transferInfo, path)
                     }
-                    return
+                    return false
                 }
                 FileJobErrorAction.CANCELED -> {
                     if (transferInfo != null) {
                         transferInfo.skipFileIgnoringSize()
                         postDeleteNotification(transferInfo, path)
                     }
-                    return
+                    return false
                 }
                 FileJobErrorAction.NEUTRAL -> throw InterruptedIOException()
                 else -> throw AssertionError(result.action)
             }
         }
     } while (retry)
+    return true
 }
 
 private fun FileJob.postDeleteNotification(transferInfo: TransferInfo, currentPath: Path) {

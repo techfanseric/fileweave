@@ -647,6 +647,9 @@
     <string name="fw_video_brightness">亮度 %1$d%%</string>
     <string name="fw_video_volume">音量 %1$d%%</string>
     <string name="fw_view_compact">小列表</string>
+    <string name="fw_view_extra_compact">紧凑列表</string>
+    <string name="fw_view_dense">密集列表</string>
+    <string name="fw_view_single_column">宽屏使用单列</string>
     <string name="fw_view_preview">列表与预览</string>
     <string name="fw_show_details">显示文件属性</string>
     <string name="fw_preview_hint">选择文件以预览</string>

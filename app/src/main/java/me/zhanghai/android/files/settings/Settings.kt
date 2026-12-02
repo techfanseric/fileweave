@@ -55,6 +55,11 @@ object Settings {
         R.string.pref_key_file_list_show_details, R.bool.pref_default_value_file_list_show_details
     )
 
+    val FILE_LIST_FORCE_SINGLE_COLUMN: SettingLiveData<Boolean> = BooleanSettingLiveData(
+        R.string.pref_key_file_list_force_single_column,
+        R.bool.pref_default_value_file_list_force_single_column
+    )
+
     val FILE_LIST_VIEW_TYPE: SettingLiveData<FileViewType> =
         EnumSettingLiveData(
             R.string.pref_key_file_list_view_type, R.string.pref_default_value_file_list_view_type,

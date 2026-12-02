@@ -104,8 +104,7 @@ object VaultSession {
         if (!GocryptfsNative.remove(requireOpen(), path)) throw IOException("Unable to delete file")
     }
 
-    fun export(path: String, output: java.io.OutputStream) {
-        val expected = generation()
+    fun export(path: String, output: java.io.OutputStream, expected: Long = generation()) {
         val total = size(path, expected)
         val handle = open(path, expected)
         val buffer = ByteArray(128 * 1024)

@@ -10,6 +10,19 @@ import org.junit.rules.TemporaryFolder
 class ScreenshotBackendTest {
     @get:Rule val temporary = TemporaryFolder()
     private fun seed(root: File, path: String): File = File(root, path).apply { parentFile!!.mkdirs(); writeBytes(byteArrayOf(1, 2, 3, 4)) }
+    @Test fun captureScopeAcceptsImagesAndRecordingsInSupportedDirectoriesOnly() {
+        for (directory in ScreenshotBackend.DIRECTORIES) {
+            assertTrue(ScreenshotBackend.isCaptureDirectory(directory))
+            assertTrue(ScreenshotBackend.isCaptureDirectory("$directory/Subfolder"))
+            assertFalse(ScreenshotBackend.isCaptureDirectory("${directory}Backup"))
+            assertFalse(ScreenshotBackend.isCaptureDirectory("$directory/.Trash"))
+        }
+        assertFalse(ScreenshotBackend.isCaptureDirectory("Pictures/Camera"))
+        assertTrue(ScreenshotBackend.isCapture("screen.PNG"))
+        assertTrue(ScreenshotBackend.isCapture("screen.MP4"))
+        assertFalse(ScreenshotBackend.isImage("screen.MP4"))
+        assertFalse(ScreenshotBackend.isCapture("download.zip"))
+    }
     @Test fun onlyKnownScreenshotDirectoriesAndImagesAreExposed() {
         val root = temporary.newFolder()
         seed(root, "Pictures/Screenshots/new.PNG"); seed(root, "DCIM/Screenshots/second.jpg")
@@ -21,10 +34,21 @@ class ScreenshotBackendTest {
             try { backend.openFile(path); fail(path) } catch (_: Exception) { }
         }
     }
+
+    @Test fun cameraCollectionsExposeOnlyTheirMediaType() {
+        val root = temporary.newFolder()
+        seed(root, "DCIM/Camera/photo.jpg")
+        seed(root, "DCIM/Camera/movie.mp4")
+        seed(root, "DCIM/Camera/notes.txt")
+        assertEquals(setOf("DCIM/Camera/photo.jpg"),
+            ScreenshotBackend(root, collection = PhoneMediaCollection.CAMERA_PHOTOS).listFiles().map { it.path }.toSet())
+        assertEquals(setOf("DCIM/Camera/movie.mp4"),
+            ScreenshotBackend(root, collection = PhoneMediaCollection.CAMERA_VIDEOS).listFiles().map { it.path }.toSet())
+    }
     @Test fun trashAndRestorePreserveBytesAndRefuseOverwrite() {
         val root = temporary.newFolder(); val path = "Pictures/Screenshots/中文 shot.png"
         val original = seed(root, path); val data = original.readBytes(); val changed = mutableListOf<File>()
-        val backend = ScreenshotBackend(root) { changed.add(it) }
+        val backend = ScreenshotBackend(root, changed = { changed.add(it) })
         val trash = backend.trash(path, path)
         assertFalse(original.exists()); assertArrayEquals(data, backend.openFile(trash).input.use { it.readBytes() })
         val item = backend.listFiles().single(); assertEquals(path, item.path); assertEquals(trash, item.trashPath)

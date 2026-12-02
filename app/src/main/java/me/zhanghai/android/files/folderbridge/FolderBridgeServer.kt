@@ -26,6 +26,8 @@ class FolderBridgeServer(
     private val port: Int,
     private val kernel: FolderBridgeKernel
 ) {
+    private val sockets = java.util.Collections.newSetFromMap(
+        java.util.concurrent.ConcurrentHashMap<Socket, Boolean>())
     private var serverSocket: ServerSocket? = null
     private var acceptThread: Thread? = null
     // Bounded to the thread count on purpose: a stalled or hostile connection must not be able
@@ -68,9 +70,12 @@ class FolderBridgeServer(
                     continue
                 }
                 consecutiveFailures = 0
+                sockets.add(socket)
+                if (!running) { sockets.remove(socket); socket.close(); continue }
                 try {
                     pool.execute { handle(socket) }
                 } catch (_: RejectedExecutionException) {
+                    sockets.remove(socket)
                     try {
                         socket.close()
                     } catch (_: Exception) { }
@@ -95,6 +100,7 @@ class FolderBridgeServer(
         } catch (_: Exception) {
             // A malformed or truncated request simply gets the connection closed.
         } finally {
+            sockets.remove(socket)
             try {
                 socket.close()
             } catch (_: Exception) { }
@@ -107,6 +113,8 @@ class FolderBridgeServer(
             serverSocket?.close()
         } catch (_: Exception) { }
         serverSocket = null
+        sockets.forEach { try { it.close() } catch (_: Exception) { } }
+        sockets.clear()
         pool.shutdownNow()
     }
 
@@ -122,13 +130,24 @@ class FolderBridgeKernel(
     private val backend: FolderBridgeBackend,
     private val token: String,
     private val model: String,
-    private val saveTranscript: ((String, String) -> Unit)? = null
+    private val saveTranscript: ((String, String, String?) -> Unit)? = null
 ) {
     var storageBackend: ((Boolean) -> me.zhanghai.android.files.lanshare.LanShareKernel.Backend?)? = null
+    /** Finder's WebDAV root is the actual phone storage, without the virtual share label. */
+    var storageMountBackend: (() -> me.zhanghai.android.files.lanshare.LanShareKernel.Backend?)? = null
+    var storageThumbnail: ((String) -> ByteArray?)? = null
     var receiveClipboard: ((String) -> Unit)? = null
     var selectionVersion: () -> Long = { 0L }
     var recordingsEnabled: () -> Boolean = { true }
+    var filesEnabled: (() -> Boolean)? = null
     var screenshotsBackend: (() -> FolderBridgeBackend?)? = null
+    var cameraBackend: ((PhoneMediaCollection) -> ScreenshotBackend?)? = null
+    var screenshotThumbnail: ((String) -> ByteArray?)? = null
+    var screenshotSyncStatus: ((Boolean) -> String)? = null
+    var recentFiles: (() -> List<RecentStorageFile>)? = null
+    var shareHistory: ((String?) -> String)? = null
+    var fileOperation: ((String) -> String)? = null
+    var recordingDurationMillis: ((FolderBridgeItem) -> Long?)? = null
     var fileContentType: String = "audio/mp4"
     /** Primary shared-storage volume, independent of the selected recordings directory. */
     var storageCapacity: () -> StorageCapacity? = { null }
@@ -137,6 +156,12 @@ class FolderBridgeKernel(
         val isValid: Boolean
             get() = totalBytes > 0 && availableBytes in 0..totalBytes
     }
+    data class RecentStorageFile(
+        val name: String,
+        val path: String,
+        val size: Long,
+        val addedSeconds: Long
+    )
     private val tokenBytes = token.toByteArray(Charsets.UTF_8)
 
     /** Files counted by the most recent scan; -1 when the last scan failed or has not run. */
@@ -202,12 +227,35 @@ class FolderBridgeKernel(
             return
         }
 
+        if (path == "/v1/shares") {
+            if (method != "GET" && method != "POST") { respondJson(output, 405, errorJson("GET or POST required")); return }
+            val operation = shareHistory
+            if (operation == null) { respondJson(output, 501, errorJson("Share history unavailable")); return }
+            try { respondJson(output, 200, operation(if (method == "POST") body.toString(Charsets.UTF_8) else null)) }
+            catch (error: Exception) { respondJson(output, 400, errorJson(error.message ?: "Share history failed")) }
+            return
+        }
+        if (path == "/v1/operations") {
+            if (method != "POST") { respondJson(output, 405, errorJson("POST required")); return }
+            val operation = fileOperation
+            if (operation == null) { respondJson(output, 501, errorJson("File operations unavailable")); return }
+            try {
+                respondJson(output, 200, operation(body.toString(Charsets.UTF_8)))
+            } catch (error: Exception) {
+                respondJson(output, 400, errorJson(error.message ?: "File operation failed"))
+            }
+            return
+        }
         if (path == "/v1/storage" || path == "/v1/storage/file") {
             if (method != "GET" && method != "HEAD") { respondJson(output, 405, errorJson("Read only")); return }
             var responseStarted = false
             try {
                 val selected = queryParam(query, "selected") == "1"
-                val storage = storageBackend?.invoke(selected)
+                val storage = if (queryParam(query, "mount") == "1") {
+                    storageMountBackend?.invoke()
+                } else {
+                    storageBackend?.invoke(selected)
+                }
                 if (storage == null) {
                     respondJson(output, 200, "{\"enabled\":false,\"version\":${selectionVersion()},\"items\":[]}")
                     return
@@ -232,19 +280,80 @@ class FolderBridgeKernel(
             }
             return
         }
-        if (path.startsWith("/v1/screenshots")) {
-            val scope = screenshotsBackend?.invoke()
+        if (path == "/v1/storage/thumbnail") {
+            dispatch(output, method, "GET") {
+                val relative = queryParam(query, "path")?.takeIf(FolderBridgePaths::isSafeRelativePath)
+                val bytes = try { relative?.let { storageThumbnail?.invoke(it) } } catch (_: Exception) { null }
+                if (bytes == null || bytes.isEmpty() || bytes.size > ScreenshotBackend.MAX_THUMBNAIL_BYTES) {
+                    respondJson(output, 404, errorJson("Thumbnail unavailable"))
+                } else {
+                    output.write(("HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: ${bytes.size}\r\n" +
+                        "Cache-Control: no-store\r\nConnection: close\r\n\r\n").toByteArray())
+                    output.write(bytes)
+                    output.flush()
+                }
+            }
+            return
+        }
+        if (path == "/v1/recent") {
+            if (method != "GET") { respondJson(output, 405, errorJson("Read only")); return }
+            if (storageBackend?.invoke(false) == null) {
+                respondJson(output, 200, "{\"enabled\":false,\"items\":[]}")
+                return
+            }
+            try {
+                val items = recentFiles?.invoke().orEmpty().joinToString(",") {
+                    "{\"name\":${jsonQuote(it.name)},\"path\":${jsonQuote(it.path)}," +
+                        "\"size\":${it.size},\"added\":${it.addedSeconds}}"
+                }
+                respondJson(output, 200, "{\"enabled\":true,\"items\":[$items]}")
+            } catch (_: Exception) {
+                respondJson(output, 500, errorJson("Recent files unavailable"))
+            }
+            return
+        }
+        if (path == "/v1/screenshots/sync") {
+            val status = screenshotSyncStatus
+            if (status == null) { respondJson(output, 404, errorJson("Screenshot sync status unavailable")); return }
+            if (method != "GET" && method != "POST") { respondJson(output, 405, errorJson("GET or POST required")); return }
+            try { respondJson(output, 200, status(method == "POST")) }
+            catch (_: Exception) { respondJson(output, 500, errorJson("Screenshot sync status unavailable")) }
+            return
+        }
+        val cameraCollection = when (path.removePrefix("/v1/camera/").substringBefore('/')) {
+            "photos" -> PhoneMediaCollection.CAMERA_PHOTOS
+            "videos" -> PhoneMediaCollection.CAMERA_VIDEOS
+            else -> null
+        }.takeIf { path.startsWith("/v1/camera/") }
+        if (path.startsWith("/v1/screenshots") || cameraCollection != null) {
+            val base = if (cameraCollection != null) "/v1/camera/" + path.removePrefix("/v1/camera/").substringBefore('/') else "/v1/screenshots"
+            val scope = if (cameraCollection != null) cameraBackend?.invoke(cameraCollection) else screenshotsBackend?.invoke()
             if (scope == null) { respondJson(output, 403, errorJson("Screenshots sharing unavailable")); return }
+            if (path == "$base/thumbnail") {
+                dispatch(output, method, "GET") {
+                    val relative = queryParam(query, "path")?.takeIf(FolderBridgePaths::isSafeRelativePath)
+                    val bytes = try { relative?.let { if (scope is ScreenshotBackend) scope.thumbnail(it) else screenshotThumbnail?.invoke(it) } } catch (_: Exception) { null }
+                    if (bytes == null || bytes.isEmpty() || bytes.size > ScreenshotBackend.MAX_THUMBNAIL_BYTES) {
+                        respondJson(output, 404, errorJson("Thumbnail unavailable"))
+                    } else {
+                        output.write(("HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: ${bytes.size}\r\n" +
+                            "Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n").toByteArray())
+                        output.write(bytes)
+                        output.flush()
+                    }
+                }
+                return
+            }
             // Reuse the authenticated recording protocol, including range reads and
             // verified trash/restore. The backend only admits screenshot directories.
             val delegate = FolderBridgeKernel(scope, token, model)
             delegate.fileContentType = "application/octet-stream"
-            delegate.recordingsEnabled = { screenshotsBackend?.invoke() != null }
+            delegate.recordingsEnabled = { if (cameraCollection != null) cameraBackend?.invoke(cameraCollection) != null else screenshotsBackend?.invoke() != null }
             val route = when (path) {
-                "/v1/screenshots" -> "/v1/tree"
-                "/v1/screenshots/file" -> "/v1/file"
-                "/v1/screenshots/trash" -> "/v1/trash"
-                "/v1/screenshots/restore" -> "/v1/restore"
+                "$base" -> "/v1/tree"
+                "$base/file" -> "/v1/file"
+                "$base/trash" -> "/v1/trash"
+                "$base/restore" -> "/v1/restore"
                 else -> { respondJson(output, 404, errorJson("Unknown screenshot endpoint")); return }
             }
             val rewritten = "$method $route" + (if (query.isEmpty()) "" else "?$query") + " HTTP/1.1\r\n" +
@@ -272,12 +381,14 @@ class FolderBridgeKernel(
             "/v1/file" -> dispatch(output, method, "GET") { serveFile(query, headers, output) }
             "/v1/transcript" -> dispatch(output, method, "POST") {
                 val transcriptPath = queryParam(query, "path")
+                val digest = queryParam(query, "sha256")
                 if (transcriptPath.isNullOrEmpty() || !FolderBridgePaths.isSafeRelativePath(transcriptPath)
+                    || digest != null && !TranscriptFiles.digestPattern.matches(digest)
                     || body.isEmpty() || saveTranscript == null) {
                     respondJson(output, 400, errorJson("Invalid transcript"))
                 } else {
                     try {
-                        saveTranscript.invoke(transcriptPath, String(body, Charsets.UTF_8))
+                        saveTranscript.invoke(transcriptPath, String(body, Charsets.UTF_8), digest)
                         respondJson(output, 200, "{\"ok\":true}")
                     } catch (_: Exception) {
                         respondJson(output, 500, errorJson("Unable to save transcript"))
@@ -322,8 +433,10 @@ class FolderBridgeKernel(
             ",\"storage\":{\"volume\":\"primary\",\"totalBytes\":${it.totalBytes}," +
                 "\"availableBytes\":${it.availableBytes}}"
         } ?: ""
+        val filesSharing = filesEnabled?.invoke()?.let { ",\"filesSharing\":$it" } ?: ""
         return "{\"proto\":1,\"model\":" + jsonQuote(model) + ",\"files\":" + files +
-            ",\"root\":" + jsonQuote(backend.rootName) + storage + "}"
+            ",\"root\":" + jsonQuote(backend.rootName) + storage + filesSharing +
+            ",\"recordingsSharing\":" + recordingsEnabled() + "}"
     }
 
     private fun treeJson(): String {
@@ -340,6 +453,11 @@ class FolderBridgeKernel(
                     .append(",\"path\":").append(jsonQuote(item.path))
                     .append(",\"size\":").append(item.size)
                     .append(",\"mtime\":").append(item.mtime)
+                try {
+                    recordingDurationMillis?.invoke(item)?.takeIf { it >= 0 }?.let {
+                        builder.append(",\"durationMillis\":").append(it)
+                    }
+                } catch (_: Exception) { /* Unreadable metadata must not hide a recording. */ }
                 if (item.trashPath != null) {
                     builder.append(",\"trashPath\":").append(jsonQuote(item.trashPath))
                     // Absent when the batch directory name is not a readable stamp; the Mac
@@ -697,7 +815,7 @@ private fun percentDecode(value: String): String {
     return bytes.toByteArray().toString(Charsets.UTF_8)
 }
 
-private fun errorJson(message: String): String = "{\"ok\":false,\"error\":" + jsonQuote(message)
+private fun errorJson(message: String): String = "{\"ok\":false,\"error\":" + jsonQuote(message) + "}"
 
 /**
  * Cheap sanity gate for write operations: the documentId is provider-owned, but it must be

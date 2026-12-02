@@ -18,7 +18,7 @@
                 <com.google.android.material.button.MaterialButton android:id="@+id/stop"
                     style="?attr/borderlessButtonStyle" android:layout_width="wrap_content"
                     android:layout_height="wrap_content" android:minHeight="48dp"
-                    android:text="@string/stop" android:visibility="gone" />
+                    android:text="@string/fw_lan_stop_this_share" android:visibility="gone" />
             </LinearLayout>
             <TextView android:id="@+id/scope" android:layout_width="match_parent"
                 android:layout_height="wrap_content" android:layout_marginTop="4dp"
@@ -67,6 +67,10 @@
                         android:layout_height="wrap_content" android:layout_weight="1"
                         android:minHeight="48dp" android:maxLines="2" android:text="@string/fw_lan_send" />
                 </LinearLayout>
+                <TextView android:layout_width="match_parent" android:layout_height="wrap_content"
+                    android:id="@+id/manual_access" android:layout_marginTop="8dp" android:gravity="center"
+                    android:textAppearance="?attr/textAppearanceBody2" android:textIsSelectable="true"
+                    android:textColor="?android:attr/textColorSecondary" android:visibility="gone" />
                 <TextView android:layout_width="match_parent" android:layout_height="wrap_content"
                     android:layout_marginTop="8dp" android:gravity="center" android:text="@string/fw_lan_session_note"
                     android:textAppearance="?attr/textAppearanceBody2" android:textColor="?android:attr/textColorSecondary" />

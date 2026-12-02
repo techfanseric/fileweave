@@ -18,20 +18,63 @@ final class SharedFilesSession: ObservableObject {
         self.visibility = visibility
         visibilityObserver = visibility.$showsHiddenFiles.dropFirst().sink { [weak self] showsHidden in
             guard let self else { return }
-            let visibleIDs = Set(self.items.filter { FileVisibilitySettings.isVisible(name: $0.name, showsHiddenFiles: showsHidden) }.map(\.id))
+            let visibleIDs = Set(self.items.filter {
+                self.selected || FileVisibilitySettings.isVisible(name: $0.name, showsHiddenFiles: showsHidden)
+            }.map(\.id))
             self.selectedIDs.formIntersection(visibleIDs)
         }
     }
 
     var visibleItems: [PhoneFile] {
-        items.filter { FileVisibilitySettings.isVisible(name: $0.name, showsHiddenFiles: visibility.showsHiddenFiles) }
+        selected ? items : items.filter {
+            FileVisibilitySettings.isVisible(name: $0.name, showsHiddenFiles: visibility.showsHiddenFiles)
+        }
     }
     var filteredItems: [PhoneFile] {
         visibleItems.filter { search.isEmpty || $0.name.localizedCaseInsensitiveContains(search) }
     }
 
-    var lastHighlightID = ""
+    struct Highlight: Equatable { let id: String; let device: String }
+    private var browsingLocation: (path: [String], rootElided: Bool)?
+    private(set) var highlight: Highlight?
     private(set) var latestLoad: SharedFilesLoadToken?
+    func clearSource() {
+        latestLoad = nil
+        source = nil
+        items = []
+        selectedIDs = []
+        refreshID = UUID()
+    }
+
+    func showLocation(_ path: [String], selected: Bool = false) {
+        highlight = nil
+        openLocation(path, selected: selected)
+    }
+
+    func showHighlight(id: String, device: String) {
+        highlight = Highlight(id: id, device: device)
+        openLocation([], selected: true)
+    }
+
+    func resumeBrowsing() {
+        let previous = browsingLocation
+        showLocation(previous?.path ?? [])
+        rootElided = previous?.rootElided ?? false
+    }
+
+    private func openLocation(_ path: [String], selected: Bool) {
+        if selected && !self.selected {
+            browsingLocation = (self.path, self.rootElided)
+        } else if !selected {
+            browsingLocation = nil
+        }
+        self.path = path
+        self.selected = selected
+        rootElided = false
+        search = ""
+        clearSource()
+    }
+
     func beginLoad() -> SharedFilesLoadToken {
         let token = SharedFilesLoadToken(generation: UUID(), path: path, selected: selected)
         latestLoad = token
@@ -60,8 +103,6 @@ final class SharedFilesSession: ObservableObject {
     @Published var loading = false
     @Published var message: String?
     @Published var search = ""
-    @Published var transfer: Task<Void, Never>?
-    @Published var transferring = false
     @Published var refreshID = UUID()
 }
 
@@ -72,14 +113,25 @@ struct SharedFilesView: View {
     private enum FocusTarget: Hashable { case idle, search }
     @FocusState private var focus: FocusTarget?
     @ObservedObject var session: SharedFilesSession
+    /// The home workspace pairs recent files with the phone clipboard.  In
+    /// that context its sibling supplies the secondary pane instead of the
+    /// generic empty preview.
+    var showsPreview = true
+    var showsFooter = true
     @ObservedObject private var visibility = FileVisibilitySettings.shared
     @StateObject private var preview = FilePreviewModel()
     @State private var previewAllowed = true
     @State private var previewRevision = UUID()
+    @ObservedObject private var actions = PhoneFileActions.shared
     private var previewFiles: [PhoneFile] { filteredItems.filter { selectedIDs.contains($0.id) } }
     private var previewRequest: FilePreviewRequest {
         FilePreviewRequest(files: previewFiles, path: path, selected: selected,
                            source: source.map(ObjectIdentifier.init), enabled: enabled && previewAllowed, version: session.version, revision: previewRevision)
+    }
+    private var previewAudioLocation: PreviewAudioLocation? {
+        guard let source, previewFiles.count == 1 else { return nil }
+        return PreviewAudioLocation(device: source.storageIdentity, path: (path + [previewFiles[0].name]).joined(separator: "/"),
+                                    selected: selected, version: session.version)
     }
     private var source: FileWeaveFolderSource? { get { session.source } nonmutating set { session.source = newValue } }
     private var items: [PhoneFile] { get { session.items } nonmutating set { session.items = newValue } }
@@ -91,8 +143,7 @@ struct SharedFilesView: View {
     private var loading: Bool { get { session.loading } nonmutating set { session.loading = newValue } }
     private var message: String? { get { session.message } nonmutating set { session.message = newValue } }
     private var search: String { get { session.search } nonmutating set { session.search = newValue } }
-    private var transfer: Task<Void, Never>? { get { session.transfer } nonmutating set { session.transfer = newValue } }
-    private var transferring: Bool { get { session.transferring } nonmutating set { session.transferring = newValue } }
+    private var transferring: Bool { actions.isDownloading }
     private var refreshID: UUID { get { session.refreshID } nonmutating set { session.refreshID = newValue } }
 
     var body: some View {
@@ -104,7 +155,7 @@ struct SharedFilesView: View {
                     .frame(height: 24)
                 Menu {
                 Picker(L("文件范围"), selection: Binding(get: { selected }, set: { value in
-                    selected = value; path = []; selectedIDs = []; search = ""; refreshID = UUID()
+                    if value { session.showLocation([], selected: true) } else { session.resumeBrowsing() }
                 })) {
                     Text(L("全部文件")).tag(false)
                     Text(L("刚刚共享")).tag(true)
@@ -116,18 +167,14 @@ struct SharedFilesView: View {
                     Toggle(L("显示隐藏文件"), isOn: $visibility.showsHiddenFiles)
                 } label: { Image(systemName: "ellipsis.circle") }
                 .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().help(L("显示"))
-                Button { refreshID = UUID() } label: { Image(systemName: "arrow.clockwise") }
-                    .buttonStyle(.borderless)
-                    .help(L("刷新目录"))
-                    .accessibilityLabel(L("刷新目录"))
             }
             .font(.system(size: 12))
             .controlSize(.regular)
             .padding(.horizontal, 16)
             .padding(.vertical, 7)
             }
-            if path.count > (rootElided ? 1 : 0) { breadcrumbs }
-            if !overviewVisible || path.count > (rootElided ? 1 : 0) { Divider() }
+            if selected || path.count > (rootElided ? 1 : 0) { breadcrumbs }
+            if !overviewVisible || selected || path.count > (rootElided ? 1 : 0) { Divider() }
             GeometryReader { geometry in
             HStack(spacing: 0) {
             Group {
@@ -155,6 +202,7 @@ struct SharedFilesView: View {
                             ForEach(filteredItems) { item in
                             fileRow(item)
                                 .tag(item.id)
+                                .onAppear { acknowledgeVisibleSelection() }
                                 .fileWeaveListRow(isSelected: selectedIDs.contains(item.id))
                                 .listRowInsets(EdgeInsets(top: 2, leading: 16, bottom: 2, trailing: 16))
                             }
@@ -165,15 +213,24 @@ struct SharedFilesView: View {
                                 Button(L("打开文件夹")) { navigate(to: path + [item.name]) }.disabled(transferring)
                             }
                             if !targets.isEmpty {
-                                Button(L("下载到 Mac 收件箱")) { saveItems(targets, copy: false) }.disabled(transferring)
-                                Button(L("复制文件，可在访达中粘贴")) { saveItems(targets, copy: true) }.disabled(transferring)
+                                Button(L("复制 CLI 命令")) { copyCLI(for: targets) }
+                                Divider()
+                                if targets.count == 1, let item = targets.first {
+                                    PhoneFileOperationMenu(item: actionItem(item), source: source, imageSize: item.size)
+                                    Button(L("永久删除…"), role: .destructive) { if let source { actions.delete(actionItem(item), source: source) } }
+                                } else {
+                                    Button(L("复制供手机内粘贴")) { if let source { actions.stage(targets.map(actionItem), source: source, cut: false) } }
+                                    Button(L("剪切供手机内移动")) { if let source { actions.stage(targets.map(actionItem), source: source, cut: true) } }
+                                }
+                                Button(L("下载到 Mac")) { saveItems(targets) }.disabled(transferring)
                             }
+                            Button(L("粘贴到此文件夹")) { pasteHere() }.disabled(!actions.canPaste(source: source))
                         } primaryAction: { ids in
                             guard !transferring else { return }
                             let targets = filteredItems.filter { ids.contains($0.id) }
                             if let item = targets.first, targets.count == 1, item.directory {
                                 navigate(to: path + [item.name])
-                            } else { saveItems(targets, copy: false) }
+                            } else { saveItems(targets) }
                         }
                         .listStyle(.plain)
                         .background(SelectionToggleObserver(ids: filteredItems.map(\.id), selected: selectedIDs, excludingTrailing: 32) { selectedIDs = [] })
@@ -182,35 +239,42 @@ struct SharedFilesView: View {
                     }
                 }
             }.frame(maxWidth: .infinity, maxHeight: .infinity)
-            Divider()
-            FilePreviewPane(model: preview, files: previewFiles,
-                            path: "/" + (path + (previewFiles.count == 1 ? [previewFiles[0].name] : [])).joined(separator: "/"),
-                            reload: { previewRevision = UUID() })
-                .frame(width: min(340, max(180, geometry.size.width / 3)))
+            if showsPreview {
+                Divider()
+                FilePreviewPane(model: preview, files: previewFiles,
+                                path: "/" + (path + (previewFiles.count == 1 ? [previewFiles[0].name] : [])).joined(separator: "/"),
+                                reload: { previewRevision = UUID() }, audioLocation: previewAudioLocation)
+                    .frame(width: min(340, max(180, geometry.size.width / 3)))
+            }
             }
             }.frame(maxHeight: .infinity)
-            if !session.visibleItems.isEmpty || transferring || overviewVisible {
+            if showsFooter && (!session.visibleItems.isEmpty || transferring || overviewVisible) {
                 Divider()
                 HStack(spacing: 8) {
                     if overviewVisible {
                         Button { NotificationCenter.default.post(name: .fileWeaveShowDevice, object: nil) } label: {
                             HStack(spacing: 5) {
-                                Image(systemName: app.link.isReady ? "iphone.gen3.radiowaves.left.and.right" : "iphone.slash")
-                                    .foregroundStyle(app.link.isReady ? Color.accentColor : .secondary)
-                                Text(app.link.title).lineLimit(1).truncationMode(.middle)
+                                Image(systemName: bridge.connectedPhoneID != nil ? "iphone.gen3.radiowaves.left.and.right" : "iphone.slash")
+                                    .foregroundStyle(bridge.connectedPhoneID != nil ? Color.accentColor : .secondary)
+                                Text(bridge.statusLine).lineLimit(1).truncationMode(.middle)
                             }
                         }.buttonStyle(.borderless).help(L("设备与设置"))
-                        Text(app.link.isReady ? L("已连接") : bridge.statusLine).lineLimit(1).foregroundStyle(.secondary)
+                        if case .ready(let device) = app.link {
+                            Text(device.name).lineLimit(1).foregroundStyle(.secondary)
+                        }
                         Text("·").foregroundStyle(.tertiary).accessibilityHidden(true)
                     }
-                    if transferring && !overviewVisible { ProgressView().controlSize(.small); Button(L("取消")) { transfer?.cancel() } }
-                    Text((overviewVisible && (transferring || message == app.infoText || message == app.errorText) ? nil : message)
-                        ?? (selected ? L("{0} 项 · {1}", filteredItems.count, L("刚刚共享")) : L("{0} 项", filteredItems.count)))
-                        .font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(2)
+                    if overviewVisible {
+                        overviewStatus
+                    } else {
+                        Text(message ?? (selected ? L("{0} 项 · {1}", filteredItems.count, L("刚刚共享")) : L("{0} 项", filteredItems.count)))
+                            .font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(2)
+                    }
                     Spacer()
+                    PhoneStorageFooter()
                     if !selectedIDs.isEmpty && !transferring {
                         Text(L("已选 {0}", selectedIDs.count)).font(.caption).foregroundStyle(.secondary)
-                        Button(L("下载所选…")) { saveItems(filteredItems.filter { selectedIDs.contains($0.id) }, copy: false) }
+                        Button(L("下载所选…")) { saveItems(filteredItems.filter { selectedIDs.contains($0.id) }) }
                     }
                 }.padding(.horizontal, 12).padding(.vertical, 10)
             }
@@ -226,7 +290,7 @@ struct SharedFilesView: View {
             #endif
             await preview.load(file: request.enabled && request.files.count == 1 ? request.files.first : nil,
                                path: (request.path + (request.files.count == 1 ? [request.files[0].name] : [])).joined(separator: "/"),
-                               source: source, selected: request.selected)
+                               source: source, selected: request.selected, version: request.version)
         }
         .onDisappear { preview.clear() }
         .onReceive(DistributedNotificationCenter.default().publisher(for: Notification.Name("com.apple.screenIsLocked"))) { _ in
@@ -248,23 +312,14 @@ struct SharedFilesView: View {
             previewAllowed = true; refreshID = UUID()
         }
         .task(id: refreshID) {
+            guard app.isPanelVisible || DebugPreview.isEnabled else { return }
             await load()
             while app.isPanelVisible && !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: source == nil ? 5_000_000_000 : 10_000_000_000)
                 if app.isPanelVisible && !Task.isCancelled { await load(showProgress: false) }
             }
         }
-        .onChange(of: bridge.highlightID) { _, _ in
-            session.lastHighlightID = bridge.highlightID
-            source = nil; selected = true; path = []; selectedIDs = []; refreshID = UUID()
-        }
-         .onAppear {
-            focus = .idle
-            if !bridge.highlightID.isEmpty && bridge.highlightID != session.lastHighlightID {
-                session.lastHighlightID = bridge.highlightID
-                selected = true; path = []; selectedIDs = []; refreshID = UUID()
-            }
-        }
+        .onAppear { focus = .idle }
         .onChange(of: path) { _, _ in selectedIDs = [] }
         .defaultFocus($focus, .idle)
         .onChange(of: app.isPanelVisible) { _, visible in
@@ -273,10 +328,41 @@ struct SharedFilesView: View {
         }
         .onExitCommand { focus = .idle }
         .onReceive(NotificationCenter.default.publisher(for: .fileWeaveFind)) { _ in focus = .search }
+        .onReceive(NotificationCenter.default.publisher(for: .phoneFilesChanged)) { _ in refreshID = UUID() }
 
     }
+
+    @ViewBuilder private var overviewStatus: some View {
+        if let title = app.activeTaskTitle {
+            HStack(spacing: 5) {
+                ProgressView().controlSize(.small)
+                Text(title).lineLimit(1)
+                if app.fileTransferTitle != nil {
+                    Button { app.cancelFileTransfer() } label: { Image(systemName: "xmark.circle") }
+                        .buttonStyle(.borderless).help(L("取消"))
+                        .accessibilityLabel(L("取消"))
+                }
+            }.help(title)
+        } else if let error = app.errorText {
+            Label(LocalizedText.refresh(error), systemImage: "exclamationmark.triangle")
+                .foregroundStyle(.red).lineLimit(1).help(error)
+        } else if let info = app.infoText {
+            Text(info).lineLimit(1).help(info)
+        } else {
+            Text(selected ? L("{0} 项 · {1}", filteredItems.count, L("刚刚共享")) : L("{0} 项", filteredItems.count))
+                .lineLimit(1)
+        }
+    }
+
     private var breadcrumbs: some View {
         HStack(spacing: 8) {
+            if selected {
+                Button { session.resumeBrowsing() } label: {
+                    Label(L("返回内置存储"), systemImage: "arrow.backward")
+                }
+                .fixedSize().foregroundStyle(Color.accentColor)
+                Divider().frame(height: 12)
+            }
             if path.count > (rootElided ? 1 : 0) {
                 Button { path.removeLast(); search = ""; refreshID = UUID() } label: {
                     Image(systemName: "chevron.left")
@@ -288,6 +374,10 @@ struct SharedFilesView: View {
                 breadcrumbTrail(compact: true)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
+            if actions.canPaste(source: source) {
+                Button(L("粘贴到此文件夹")) { pasteHere() }
+                    .disabled(actions.busy).fixedSize()
+            }
         }
         .buttonStyle(.borderless)
         .font(.system(size: 11))
@@ -346,7 +436,7 @@ struct SharedFilesView: View {
                 .font(.system(size: 24))
                 .foregroundStyle(.secondary)
                 .accessibilityHidden(true)
-            Text(app.link.isReady ? (message ?? L("等待手机连接")) : app.link.title)
+            Text(message ?? (bridge.connectedPhoneID == nil ? L("等待手机连接") : L("手机共享暂不可用")))
                 .font(.system(size: 13))
                 .multilineTextAlignment(.center)
             if !app.link.isReady, let hint = app.linkHint {
@@ -391,17 +481,29 @@ struct SharedFilesView: View {
                     .font(.callout.monospacedDigit()).foregroundStyle(.secondary).lineLimit(1).fixedSize()
             }
             .contentShape(Rectangle())
-            Button { save(item, copy: false) } label: { Image(systemName: "arrow.down.to.line") }
-                .buttonStyle(.borderless)
-                .foregroundStyle(.secondary)
-                .help(L("下载到 Mac 收件箱"))
-                .accessibilityLabel(L("下载 {0}", item.name))
+            Menu {
+                if item.directory { Button(L("打开文件夹")) { navigate(to: path + [item.name]) } }
+                Button(L("复制 CLI 命令")) { copyCLI(for: [item]) }
+                Divider()
+                PhoneFileOperationMenu(item: actionItem(item), source: source, imageSize: item.size)
+                Button(L("下载到 Mac")) { saveItems([item]) }
+                Divider()
+                Button(L("永久删除…"), role: .destructive) { if let source { actions.delete(actionItem(item), source: source) } }
+            } label: { Image(systemName: "ellipsis") }
+                .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                .help(L("更多")).accessibilityLabel(L("更多操作：{0}", item.name))
         }
         .font(.system(size: 13))
         .padding(.vertical, 7)
         .disabled(transferring)
     }
 
+    private func actionItem(_ item: PhoneFile) -> PhoneActionItem {
+        PhoneActionItem(scope: "storage", path: (path + [item.name]).joined(separator: "/"), selected: selected, directory: item.directory)
+    }
+    private func pasteHere() {
+        if let source { actions.paste(to: PhoneActionItem(scope: "storage", path: path.joined(separator: "/"), selected: selected, directory: true), source: source) }
+    }
     @MainActor private func load(showProgress: Bool = true) async {
         if DebugPreview.isEnabled {
             loading = false; message = nil
@@ -424,7 +526,8 @@ struct SharedFilesView: View {
         }
         let token = session.beginLoad()
         let originalSource = source
-        let deviceHash = token.selected ? bridge.highlightDevice : nil
+        let highlight = token.selected ? session.highlight : nil
+        let deviceHash = highlight?.device ?? app.connectedPhoneID
         loading = showProgress; message = nil
         defer { if session.latestLoad == token { loading = false } }
         do {
@@ -439,7 +542,7 @@ struct SharedFilesView: View {
             // Work only from this request's captured path. A late root response must
             // never navigate another host back out of a directory the user opened.
             if effectivePath.isEmpty {
-                elided = result.items.count == 1 && result.items[0].directory
+                elided = !token.selected && result.items.count == 1 && result.items[0].directory
                 if elided {
                     effectivePath = [result.items[0].name]
                     result = try await resolved.listStorage(path: effectivePath.joined(separator: "/"), selected: token.selected)
@@ -456,46 +559,26 @@ struct SharedFilesView: View {
         }
     }
 
-    @MainActor private func save(_ item: PhoneFile, copy: Bool) { saveItems([item], copy: copy) }
-    @MainActor private func saveItems(_ targets: [PhoneFile], copy: Bool) {
-        guard let source, !transferring, !targets.isEmpty else { return }
-        let parent = path
-        let selection = selected
-        transferring = true; message = L("正在下载 {0} 项…", targets.count)
-        app.beginFileTransfer(message ?? L("正在下载 {0} 项…", targets.count), cancel: { session.transfer?.cancel() })
-        transfer = Task {
-            var failed = false
-            defer { transferring = false; app.finishFileTransfer(message, failed: failed) }
-            let root = MacPaths.state.appendingPathComponent("inbox")
-            let staging = root.appendingPathComponent(".incoming-\(UUID().uuidString)")
-            do {
-                try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true)
-                var destinations: [URL] = []
-                for item in targets {
-                let remote = (parent + [item.name]).joined(separator: "/")
-                let target = staging.appendingPathComponent(item.name)
-                try await download(item, path: remote, source: source, selected: selection, to: target, depth: 0)
-                try Task.checkCancellation()
-                var destination = root.appendingPathComponent(item.name)
-                if FileManager.default.fileExists(atPath: destination.path) { destination = root.appendingPathComponent("\(UUID().uuidString.prefix(8))-\(item.name)") }
-                try FileManager.default.moveItem(at: target, to: destination)
-                destinations.append(destination)
-                }
-                if copy { NSPasteboard.general.clearContents(); NSPasteboard.general.writeObjects(destinations.map { $0 as NSURL }) }
-                else { NSWorkspace.shared.activateFileViewerSelecting(destinations) }
-                message = copy ? L("已复制，可在 Finder 中粘贴") : L("已保存到 Mac 收件箱")
-            } catch { failed = !Task.isCancelled; message = Task.isCancelled ? L("已取消下载") : error.localizedDescription }
-            try? FileManager.default.removeItem(at: staging)
+    private func acknowledgeVisibleSelection() {
+        guard selected, path.isEmpty, enabled, app.isPanelVisible, let highlight = session.highlight else { return }
+        bridge.acknowledgeHighlight(id: highlight.id, device: highlight.device)
+    }
+
+    @MainActor private func saveItems(_ targets: [PhoneFile]) {
+        guard let source else { return }
+        actions.download(targets.map(actionItem), source: source, app: app)
+    }
+
+    private func copyCLI(for targets: [PhoneFile]) {
+        let commands = targets.map { item -> String in
+            let remote = (path + [item.name]).joined(separator: "/")
+            let quoted = "'" + remote.replacingOccurrences(of: "'", with: "'\\''") + "'"
+            let output = "'" + item.name.replacingOccurrences(of: "'", with: "'\\''") + "'"
+            return "\(source?.cliPrefix ?? "fileweave") files \(item.directory ? "list" : "get") --path \(quoted)\(selected ? " --selected" : "")" + (item.directory ? "" : " --output \"$HOME/Downloads/\"\(output)")
         }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(commands.joined(separator: "\n"), forType: .string)
+        message = L("已复制 CLI 命令，可交给 AI 读取。")
     }
-    private func download(_ item: PhoneFile, path: String, source: FileWeaveFolderSource, selected: Bool, to destination: URL, depth: Int) async throws {
-        try Task.checkCancellation()
-        guard depth < 64 else { throw SourceError.server(L("目录层级过深")) }
-        if item.directory {
-            try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
-            let listing = try await source.listStorage(path: path, selected: selected)
-            guard listing.enabled else { throw SourceError.server(L("手机已停止共享")) }
-            for child in listing.items { try await download(child, path: path + "/" + child.name, source: source, selected: selected, to: destination.appendingPathComponent(child.name), depth: depth + 1) }
-        } else { try await source.downloadStorage(path: path, selected: selected, to: destination) }
-    }
+
 }

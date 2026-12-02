@@ -39,6 +39,9 @@ class LanShareBackend(
         Paths.get(path.toFile().canonicalPath)
     } else path.normalize()
 
+    /** Paired operations use the same scope/symlink checks as reads; guest HTTP stays read-only. */
+    fun resolveForPairedOperation(parts: List<String>): Path = resolve(parts)
+
     private fun resolve(parts: List<String>): Path {
         LanSharePathPolicy.requireComponents(parts)
         val root: Path

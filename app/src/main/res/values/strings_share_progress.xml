@@ -1,0 +1,21 @@
+<resources>
+    <string name="fw_send_file_to_mac_downloads">Send to Mac Downloads</string>
+    <string name="fw_share_connecting">Connecting to the Mac…</string>
+    <string name="fw_share_opening">Opening the selected items on the Mac…</string>
+    <string name="fw_share_notified">The Mac was notified. Look in Phone Files → Recently Shared.</string>
+    <string name="fw_share_batch_progress">Sent %1$d of %2$d</string>
+    <string name="fw_share_retry_remaining">Retry remaining items</string>
+    <string name="fw_share_reconnect">Could not reach the paired Mac. Open FileWeave on the Mac and check the connection, then retry.</string>
+    <string name="fw_share_source_unavailable">Could not read this file. Check that it is still available.</string>
+    <string name="fw_share_result_unknown">Could not confirm the last file. Check Downloads on the Mac before continuing.</string>
+    <string name="fw_share_verified_absent">It is missing · Retry</string>
+    <string name="fw_share_verified_received">It arrived · Continue</string>
+    <plurals name="fw_share_shown_count">
+        <item quantity="one">%d item opened on the Mac.</item>
+        <item quantity="other">%d items opened on the Mac.</item>
+    </plurals>
+    <plurals name="fw_share_saved_count">
+        <item quantity="one">%d file saved to Downloads on the Mac.</item>
+        <item quantity="other">%d files saved to Downloads on the Mac.</item>
+    </plurals>
+</resources>

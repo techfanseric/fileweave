@@ -167,6 +167,7 @@ open class LanShareActivity : AppActivity() {
         val running = state.url != null
         binding.sessionTitle.setText(when {
             reviewingIncoming -> R.string.fw_lan_review_heading
+            running && state.starting -> R.string.fw_lan_preparing_replacement
             running -> R.string.fw_lan_running
             state.starting -> R.string.fw_lan_preparing
             else -> R.string.fw_lan_stopped
@@ -185,7 +186,9 @@ open class LanShareActivity : AppActivity() {
         binding.statusMessage.text = state.error
         binding.statusMessage.isVisible = state.error != null && !reviewingIncoming
         binding.sendBlock.isVisible = running && !reviewingIncoming
-        binding.address.text = state.directAccessUrl ?: state.url
+        binding.address.text = state.url
+        binding.manualAccess.text = state.accessCode?.let { getString(R.string.fw_lan_manual_code, it) }
+        binding.manualAccess.isVisible = running && state.accessCode != null && !reviewingIncoming
         binding.copyLink.isEnabled = running
         binding.sendLink.isEnabled = running
         binding.startGlobal.isVisible = !running && !state.starting && !reviewingIncoming
@@ -268,7 +271,7 @@ open class LanShareActivity : AppActivity() {
         } catch (_: Exception) { message(R.string.fw_lan_receive_invalid) }
     }
 
-    private fun currentDirectLink(): String? = LanShareService.state.value?.let { it.directAccessUrl ?: it.url }
+    private fun currentDirectLink(): String? = LanShareService.state.value?.url
 
     private fun updateIncomingDetails() {
         binding.incomingPreview.maxLines = if (incomingExpanded) Int.MAX_VALUE else 5

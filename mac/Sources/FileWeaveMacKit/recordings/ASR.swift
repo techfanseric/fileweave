@@ -176,6 +176,7 @@ public enum ASR {
         case notInstalled
         case scriptMissing
         case noOutput
+        case noSpeech
         case ffmpegFailed(String)
         case transcribeFailed(String)
 
@@ -183,6 +184,7 @@ public enum ASR {
             switch self {
             case .notInstalled: return L("转录环境未安装")
             case .scriptMissing: return L("转录脚本缺失（app 安装不完整）")
+            case .noSpeech: return L("未识别到语音")
             case .noOutput: return L("转录没有产出结果")
             case .ffmpegFailed(let m): return L("音频转换失败：{0}", m)
             case .transcribeFailed(let m): return m
@@ -299,6 +301,8 @@ public enum ASR {
                 let out = collected.trimmingCharacters(in: .whitespacesAndNewlines)
                 if code == 0 {
                     cont.resume(returning: out)
+                } else if code == 7 {
+                    cont.resume(throwing: ASRError.noSpeech)
                 } else {
                     cont.resume(throwing: ASRError.transcribeFailed(err.isEmpty ? out : err))
                 }
