@@ -11,7 +11,7 @@ public struct FileWeaveBuild: Decodable, Sendable {
         if let url = MacPaths.bundleResources?.appendingPathComponent("BuildInfo.json"),
            let data = try? Data(contentsOf: url),
            let build = try? JSONDecoder().decode(Self.self, from: data) { return build }
-        return Self(version: "0.4.0-dev", build: "source", revision: "unknown", builtAt: "unknown", runtime: "source")
+        return Self(version: "0.4.1-dev", build: "source", revision: "unknown", builtAt: "unknown", runtime: "source")
     }()
 
     public var diagnosticSummary: String {

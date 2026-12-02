@@ -536,6 +536,7 @@ public struct FileWeavePopoverView: View {
 /// loading/error content and the height proposed by the surrounding window.
 private struct OverviewPaneHeader: View {
     let title: String
+    var typeFilter: Binding<RecentFileType>?
     var refreshing = false
     var refresh: (() -> Void)?
 
@@ -543,6 +544,14 @@ private struct OverviewPaneHeader: View {
         HStack {
             Text(title).font(.headline).lineLimit(1)
             Spacer(minLength: 0)
+            if let typeFilter {
+                Picker(L("文件类型"), selection: typeFilter) {
+                    ForEach(RecentFileType.allCases, id: \.self) { kind in
+                        Text(L(kind.rawValue)).tag(kind)
+                    }
+                }.pickerStyle(.menu).labelsHidden().fixedSize().controlSize(.small)
+                    .help(L("文件类型"))
+            }
             if let refresh {
                 Button(action: refresh) { Label(L("立即刷新最近文件"), systemImage: "arrow.clockwise") }
                     .labelStyle(.iconOnly)
@@ -587,7 +596,7 @@ private struct WorkspaceContentView: View {
             HStack(alignment: .top, spacing: 0) {
                 VStack(spacing: 0) {
                     OverviewPaneHeader(title: recent.usesStorageFallback ? L("手机文件") : L("最近文件"),
-                                       refreshing: recent.loading, refresh: {
+                                       typeFilter: $recent.typeFilter, refreshing: recent.loading, refresh: {
                                            workspace.refreshRecentFiles(deviceID: app.connectedPhoneID)
                                        })
                     Divider()
@@ -711,7 +720,6 @@ private struct DeviceWorkspaceView: View {
                     }.pickerStyle(.menu).frame(maxWidth: 300, alignment: .leading)
                     Toggle(L("显示隐藏文件"), isOn: $visibility.showsHiddenFiles)
                         .help(L("在手机文件中显示以点开头的项目。"))
-                    FinderMountControls(mount: app.finderMount, connected: app.connectedPhoneID != nil)
                     Toggle(L("登录时启动"), isOn: Binding(get: { login.isEnabled }, set: { login.setEnabled($0) }))
                         .disabled(!login.isAvailable)
                     if let error = login.lastError { Label(LocalizedText.refresh(error), systemImage: "exclamationmark.triangle").foregroundStyle(.red) }
@@ -728,29 +736,5 @@ private struct DeviceWorkspaceView: View {
         // Capacity is reference information, not a hidden secondary setting.
         // Keep it open and give the summary and trend equal horizontal weight.
         .onAppear { showsStorage = true; login.refresh() }
-    }
-}
-
-private struct FinderMountControls: View {
-    @ObservedObject var mount: FinderMount
-    let connected: Bool
-
-    var body: some View {
-        Toggle(L("连接手机时自动挂载到访达"), isOn: Binding(get: { mount.isEnabled }, set: { mount.setEnabled($0) }))
-        HStack {
-            Button(L(mount.status == .unavailable ? "重试挂载手机到访达" : "在访达中显示手机")) { mount.reveal() }
-                .disabled(!connected || !mount.isEnabled)
-            switch mount.status {
-            case .connecting:
-                ProgressView().controlSize(.small)
-                Text(L("正在挂载手机到访达…")).font(.callout).foregroundStyle(.secondary)
-            case .unavailable:
-                Label(L("手机未能挂载到访达"), systemImage: "exclamationmark.triangle")
-                    .font(.callout).foregroundStyle(.secondary)
-            default:
-                EmptyView()
-            }
-        }
-        .disabled(!mount.isEnabled)
     }
 }

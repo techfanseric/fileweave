@@ -201,7 +201,6 @@ class FolderBridgeService : Service() {
             check(done.await(3, java.util.concurrent.TimeUnit.SECONDS) && !failed.get())
         }
         kernel.storageBackend = PairedShares::backend
-        kernel.storageMountBackend = PairedShares::mountBackend
         kernel.storageThumbnail = PairedShares::storageThumbnail
         kernel.filesEnabled = { PairedShares.files }
         kernel.recentFiles = { RecentFilesBridge.list(this) }

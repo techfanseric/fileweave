@@ -2,7 +2,16 @@
 
 日期：2026-10-22 起，2026-12-02 更新。此记录说明实际完成的验证，不等同于独立安全审计或全设备兼容性认证。
 
-**最新状态（2026-12-02，0.4.0-dev 预发布）：Android 与 Mac 测试全部通过，Mac 已覆盖安装，VER-AN10 实测访达自动挂载、批量删除确认与手机内复制／移动。** 早期记录保留在下方。
+**最新状态（2026-12-02，0.4.1-dev 预发布）：访达挂载已整体移除，最近文件新增类型筛选；Android 与 Mac 测试全部通过，两端已覆盖安装并打开，CLI 经新 Android 版实读手机存储。** 早期记录（含 0.4.0-dev 的访达挂载验证）保留在下方，仅作历史。
+
+## 0.4.1-dev 预发布（2026-12-02）
+
+- 移除范围：Mac 删除 `FinderMount.swift`、`finder_dav.py`、挂载菜单入口、设备页开关与相关测试和文案，`build.sh` 不再打包 WebDAV 代理；Android 删除 `storageMountBackend` 与 `mount=1` 分支，普通 `Phone storage/...` 浏览协议不变。本机已清理旧挂载目录、`mountPhoneInFinder` 偏好与遗留卷。
+- Android：`assembleDebug`、238 项 JVM 测试（0 failure / error / skip）、`lintDebug` 0 errors（1546 warnings）。VER-AN10 以 `adb install -r` 覆盖安装 versionCode 46 / `0.4.1-dev` 并冷启动，`FileListActivity` 进入前台。
+- Mac：Swift 124 项测试（2 项可选测试跳过）0 失败；Python 35 项通过（删除访达测试后由 38 减为 35）。Release 构建、签名、覆盖安装到 `/Applications` 并启动，BuildInfo 为 `0.4.1-dev`；应用包内无 `finder_dav.py`，系统无 FileWeave 卷，用户 OpenList WebDAV 挂载保持不变。
+- 最近文件类型筛选：安装版在 All Types／Images 间切换，列表按类型收缩；新增 `testRecentTypesCombineWithSearchAndPruneBatchSelection` 覆盖类型与搜索叠加及切换时收缩多选。
+- CLI 实测：`fileweave files list --device <VER-AN10 配对键> --path 'Phone storage'` 经新 Android 版返回 45 项；另两条旧配对记录返回 `device_unreachable`，属历史重复配对数据，未删除。
+- 未覆盖：访达挂载已移除，不再验证；纯远程 Tailscale、多台 Mac、长期运行与厂商深度休眠回归仍为待办。
 
 ## 0.4.0-dev 预发布（2026-12-02）
 

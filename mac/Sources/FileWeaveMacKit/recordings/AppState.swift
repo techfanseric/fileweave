@@ -209,7 +209,6 @@ public final class AppState: ObservableObject {
     private let waitsForPhone: Bool
     @Published public private(set) var connectedPhoneID: String?
     public var isWaitingForPhone: Bool { waitsForPhone && !usesPreviewData && connectedPhoneID == nil }
-    public let finderMount = FinderMount()
     private var phoneSession = 0
     private var refreshPending = false
     private var scanTask: Task<SourceSnapshot, Error>?
@@ -377,7 +376,6 @@ public func notifyPanelOpened() { panelOpenToken &+= 1 }
     public func updatePhoneConnection(_ deviceID: String?) {
         guard waitsForPhone, !usesPreviewData, connectedPhoneID != deviceID else { return }
         connectedPhoneID = deviceID
-        finderMount.update(phoneID: deviceID)
         phoneSession &+= 1
         scanTask?.cancel()
         source = nil
@@ -440,7 +438,6 @@ public func notifyPanelOpened() { panelOpenToken &+= 1 }
         pollTask?.cancel()
         pollTask = nil
         scanTask?.cancel()
-        finderMount.shutdown()
     }
 
     // MARK: 环境预判

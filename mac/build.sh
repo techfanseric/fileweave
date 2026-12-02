@@ -92,7 +92,7 @@ if [ ! -f "$ARCHIVE" ] || ! verify_python_archive "$ARCHIVE"; then
 fi
 mkdir -p "$RUNTIME"
 tar -xzf "$ARCHIVE" -C "$RUNTIME"
-cp "$ROOT/bridge.py" "$ROOT/pairing.py" "$ROOT/tailnet_discovery.py" "$ROOT/finder_dav.py" "$RUNTIME/"
+cp "$ROOT/bridge.py" "$ROOT/pairing.py" "$ROOT/tailnet_discovery.py" "$RUNTIME/"
 "$RUNTIME/python/bin/python3" -B -E "$RUNTIME/bridge.py" --help >/dev/null
 cat > "$APP/Contents/Resources/BuildInfo.json" <<JSON
 {"version":"$VERSION_NAME","build":"$BUILD_MARK","revision":"$REVISION","builtAt":"$BUILT_AT","runtime":"bundled-python-3.13.18"}

@@ -24,7 +24,7 @@
 
 ## Mac 文件与文本互通
 
-Mac Swift 菜单栏程序启动 Python 标准库 HTTPS 服务；只暴露明确的 shared 目录，接收文件以临时文件原子发布到系统“下载”文件夹，重名时不覆盖。传送元数据追加写入本地历史，清除历史不删除文件。默认端口 8787。Swift 通过子进程事件接收监听就绪、配对请求、认证活动和传输记录更新。待机时 HTTPS 监听阻塞等待，Mac 不轮询文件、剪贴板或手机。首次收到已配对手机的认证请求后恢复后台同步，约 20 秒没有该手机的认证请求后停止，仍可接收重新连接。子进程异常退出和 Bonjour 发布失败均采用定时重试。传送历史位于“更多”菜单，不设置独立收件箱页面。手机连接后，`FinderMount` 启动包内 `finder_dav.py` 在 127.0.0.1 提供只读 WebDAV，把请求转译为配对手机的存储接口（`mount=1`，根目录即内部存储），再由系统 `mount_webdav` 以设备名挂载到 `Application Support/FileWeave/Mounts/`；目录列表在代理端复用 2 秒缓存，断开或退出时卸载。Tailscale 发现由 `tailnet_discovery.py` 读取本机 Tailscale 状态并向同账号在线 Android 节点单播公开发现信息，手机端只在 VPN 地址接受该提示。
+Mac Swift 菜单栏程序启动 Python 标准库 HTTPS 服务；只暴露明确的 shared 目录，接收文件以临时文件原子发布到系统“下载”文件夹，重名时不覆盖。传送元数据追加写入本地历史，清除历史不删除文件。默认端口 8787。Swift 通过子进程事件接收监听就绪、配对请求、认证活动和传输记录更新。待机时 HTTPS 监听阻塞等待，Mac 不轮询文件、剪贴板或手机。首次收到已配对手机的认证请求后恢复后台同步，约 20 秒没有该手机的认证请求后停止，仍可接收重新连接。子进程异常退出和 Bonjour 发布失败均采用定时重试。传送历史位于“更多”菜单，不设置独立收件箱页面。Tailscale 发现由 `tailnet_discovery.py` 读取本机 Tailscale 状态并向同账号在线 Android 节点单播公开发现信息，手机端只在 VPN 地址接受该提示。
 
 Android 以固定证书、主机校验与 bearer token 认证每次请求，禁止重定向，以免凭据发送到其他主机。配对配置通过 Android Keystore 的 AES-GCM 加密并存入 noBackupFilesDir。Mac 的证书私钥及配对令牌仅放在权限受限的 `.state/`，由 Git 忽略。
 

@@ -1,5 +1,29 @@
 import SwiftUI
 import AppKit
+import UniformTypeIdentifiers
+
+enum RecentFileType: String, CaseIterable {
+    case all = "所有类型", image = "图片", video = "视频", audio = "音频"
+    case document = "文档", archive = "压缩包", other = "其他"
+
+    static func classify(_ file: PhoneFile) -> Self {
+        guard !file.directory else { return .other }
+        let ext = (file.name as NSString).pathExtension.lowercased()
+        switch FilePreviewKind.resolve(file) {
+        case .image: return .image
+        case .media: return FilePreviewKind.isAudio(file) ? .audio : .video
+        case .pdf, .text: return .document
+        case .properties:
+            switch ext {
+            case "doc", "docx", "xls", "xlsx", "ppt", "pptx", "odt", "ods", "odp", "rtf", "epub": return .document
+            case "zip", "rar", "7z", "gz", "tgz", "tar", "bz2", "xz", "zst": return .archive
+            case "mkv", "webm", "avi", "3gp", "flv", "m4v": return .video
+            case "avif", "webp", "heif", "heic": return .image
+            default: return UTType(filenameExtension: ext)?.conforms(to: .archive) == true ? .archive : .other
+            }
+        }
+    }
+}
 
 extension PhoneRecentFile {
     var folderPath: String {
@@ -27,6 +51,7 @@ final class RecentFilesSession: ObservableObject {
     @Published private(set) var loading = false
     @Published private(set) var error: String?
     @Published private(set) var usesStorageFallback = false
+    @Published var typeFilter: RecentFileType = .all { didSet { pruneSelection() } }
     @Published var query = "" {
         didSet { pruneSelection() }
     }
@@ -37,9 +62,10 @@ final class RecentFilesSession: ObservableObject {
 
     var visibleItems: [PhoneRecentFile] {
         let query = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !query.isEmpty else { return items }
+        guard typeFilter != .all || !query.isEmpty else { return items }
         return items.filter {
-            $0.name.localizedStandardContains(query) || $0.folderPath.localizedStandardContains(query)
+            (query.isEmpty || $0.name.localizedStandardContains(query) || $0.folderPath.localizedStandardContains(query))
+                && (typeFilter == .all || RecentFileType.classify($0.file) == typeFilter)
         }
     }
 
@@ -213,9 +239,10 @@ struct RecentFilesView: View {
                 ContentUnavailableView {
                     Label(L("没有匹配的文件"), systemImage: "magnifyingglass")
                 } description: {
-                    Text(L("最近文件中没有与“{0}”匹配的项目", session.query))
+                    if !session.query.isEmpty { Text(L("最近文件中没有与“{0}”匹配的项目", session.query)) }
                 } actions: {
-                    Button(L("清除搜索")) { session.query = "" }
+                    if session.typeFilter != .all { Button(L("所有类型")) { session.typeFilter = .all } }
+                    if !session.query.isEmpty { Button(L("清除搜索")) { session.query = "" } }
                 }
             } else {
                 ScrollViewReader { proxy in

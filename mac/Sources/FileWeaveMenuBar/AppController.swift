@@ -481,13 +481,6 @@ final class AppController: NSObject, NSApplicationDelegate, NSPopoverDelegate, N
         downloads.target = self
         m.addItem(downloads)
 
-        if app.connectedPhoneID != nil {
-            let phone = NSMenuItem(title: L("在访达中显示手机"), action: #selector(compactShowPhoneInFinder),
-                                   keyEquivalent: "")
-            phone.target = self
-            m.addItem(phone)
-        }
-
         let received = TransferHistoryStore.shared.recentIncoming.count
         if received > 0 {
             let showIncoming = NSMenuItem(title: L("已收到 {0} 个文件", received) + " · " + L("在访达中显示"),
@@ -533,10 +526,6 @@ final class AppController: NSObject, NSApplicationDelegate, NSPopoverDelegate, N
         statusItem.menu = compactMenu
         statusItem.button?.performClick(nil)
         statusItem.menu = nil
-    }
-
-    @objc private func compactShowPhoneInFinder() {
-        app.finderMount.reveal()
     }
 
     // MARK: 点击分发

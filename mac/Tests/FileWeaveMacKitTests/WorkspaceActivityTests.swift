@@ -3,6 +3,25 @@ import XCTest
 
 final class WorkspaceActivityTests: XCTestCase {
     @MainActor
+    func testRecentTypesCombineWithSearchAndPruneBatchSelection() {
+        let session = RecentFilesSession()
+        let names = ["phone.JPG", "clip.mp4", "call.amr", "plan.docx", "notes.md", "backup.7z", "data.unknown"]
+        let files = names.map { PhoneRecentFile(name: $0, path: "Download/" + $0, size: 1, added: 1) }
+        session.updateItems(files)
+        XCTAssertEqual(files.map { RecentFileType.classify($0.file) }, [.image, .video, .audio, .document, .document, .archive, .other])
+        session.selection = Set(files.map(\.id))
+        session.typeFilter = .document
+        XCTAssertEqual(session.selectedItems.map(\.name), ["plan.docx", "notes.md"])
+        session.query = "plan"
+        XCTAssertEqual(session.selectedItems.map(\.name), ["plan.docx"])
+        session.typeFilter = .audio
+        XCTAssertTrue(session.visibleItems.isEmpty)
+        XCTAssertTrue(session.selection.isEmpty)
+        session.typeFilter = .all
+        XCTAssertEqual(session.visibleItems.map(\.name), ["plan.docx"])
+    }
+
+    @MainActor
     func testRecentDragExtendsContractsAndAddsToTheSelection() {
         let session = RecentFilesSession()
         let files = ["a", "b", "c", "d", "e"].map {

@@ -133,8 +133,6 @@ class FolderBridgeKernel(
     private val saveTranscript: ((String, String, String?) -> Unit)? = null
 ) {
     var storageBackend: ((Boolean) -> me.zhanghai.android.files.lanshare.LanShareKernel.Backend?)? = null
-    /** Finder's WebDAV root is the actual phone storage, without the virtual share label. */
-    var storageMountBackend: (() -> me.zhanghai.android.files.lanshare.LanShareKernel.Backend?)? = null
     var storageThumbnail: ((String) -> ByteArray?)? = null
     var receiveClipboard: ((String) -> Unit)? = null
     var selectionVersion: () -> Long = { 0L }
@@ -251,11 +249,7 @@ class FolderBridgeKernel(
             var responseStarted = false
             try {
                 val selected = queryParam(query, "selected") == "1"
-                val storage = if (queryParam(query, "mount") == "1") {
-                    storageMountBackend?.invoke()
-                } else {
-                    storageBackend?.invoke(selected)
-                }
+                val storage = storageBackend?.invoke(selected)
                 if (storage == null) {
                     respondJson(output, 200, "{\"enabled\":false,\"version\":${selectionVersion()},\"items\":[]}")
                     return

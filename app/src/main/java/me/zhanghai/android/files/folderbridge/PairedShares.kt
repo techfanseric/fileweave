@@ -68,28 +68,6 @@ object PairedShares {
         }
     }
 
-    /** The Finder mount has no useful reason to expose the virtual share label as a folder. */
-    fun mountBackend(): LanShareKernel.Backend? {
-        if (!files) return null
-        val delegate = LanShareBackend(
-            listOf(Paths.get(android.os.Environment.getExternalStorageDirectory().absolutePath)),
-            "Phone storage",
-            flattenSingleRoot = true
-        )
-        return object : LanShareKernel.Backend {
-            private fun check() { check(files) { "Sharing stopped" } }
-            override fun stat(path: List<String>): LanShareKernel.Entry? { check(); return delegate.stat(path) }
-            override fun list(path: List<String>): List<LanShareKernel.Entry> { check(); return delegate.list(path) }
-            override fun open(path: List<String>, offset: Long): java.io.InputStream {
-                check()
-                return object : java.io.FilterInputStream(delegate.open(path, offset)) {
-                    override fun read(): Int { check(); return super.read() }
-                    override fun read(b: ByteArray, off: Int, len: Int): Int { check(); return `in`.read(b, off, len) }
-                }
-            }
-        }
-    }
-
     /** Returns a bounded JPEG preview for a recent image without materializing the original. */
     fun storageThumbnail(path: String): ByteArray? {
         if (!FolderBridgePaths.isSafeRelativePath(path) || !ScreenshotBackend.isImage(path)) return null

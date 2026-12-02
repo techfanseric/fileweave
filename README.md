@@ -4,9 +4,9 @@
 
 以 [Material Files](https://github.com/zhanghai/MaterialFiles) 为基础的 Android 文件管理器，保留原有浏览、文件操作和网络存储体验，新增内置视频播放、文件内容加密保险库及 Android ↔ Mac 文件与文本互通。
 
-当前版本：`0.4.0-dev`（versionCode 45），2026-12-02 预发布。安装标识：`org.fileweave.android`。
+当前版本：`0.4.1-dev`（versionCode 46），2026-12-02 预发布。安装标识：`org.fileweave.android`。
 
-[下载预发布版 APK](https://github.com/techfanseric/fileweave/releases/tag/v0.4.0-dev) · [更新记录](CHANGELOG.md) · [安装与发布说明](docs/RELEASING.md)
+[下载预发布版 APK](https://github.com/techfanseric/fileweave/releases/tag/v0.4.1-dev) · [更新记录](CHANGELOG.md) · [安装与发布说明](docs/RELEASING.md)
 
 当前 APK 使用开发签名，与已验证的本机安装版一致；尚非正式签名发行版。Mac 配套程序从源码安装（`./mac/install.sh`），为 ad-hoc 签名，不随 Release 分发二进制。
 
@@ -16,7 +16,7 @@
 - **文件内容加密**：标准 gocryptfs 格式，AES-256-GCM 内容加密并保护文件名；独立密码、自动锁定、锁定后读取会话失效。
 - **库内查看**：视频按块解密播放；小型图片和 UTF-8 文本在内存预览。预览不先完整导出为明文，敏感窗口禁止系统截图。
 - **备份与恢复**：导出／恢复密文 ZIP；用户主动选择后可导出明文副本。导入不自动删除来源明文。
-- **Mac 配套程序**：自动发现（局域网 Bonjour 与 Tailscale）、首次信任核对、自动重连与共享列表更新；连接服务异常后自动恢复，提供 HTTPS 文件传输、共享文件直接播放、主动发送／读取剪贴板文本。手机连上后自动以设备名挂载到访达侧边栏，可直接浏览手机内部存储；待机时隐藏菜单栏图标并停止后台同步。
+- **Mac 配套程序**：自动发现（局域网 Bonjour 与 Tailscale）、首次信任核对、自动重连与共享列表更新；连接服务异常后自动恢复，提供 HTTPS 文件传输、共享文件直接播放、主动发送／读取剪贴板文本。可在菜单栏浏览手机内部存储，按类型筛选最近文件；待机时隐藏菜单栏图标并停止后台同步。
 - **Mac 文件工作区**：最近文件缩略图、拖动／⌘／⇧ 多选与批量下载、手机内复制／剪切、分享、删除；按住 ⌘ 点击复制可顺手删除手机原件；删除采用两次点击确认。
 - **保留基础**：Material Files 原有 SMB / SFTP / WebDAV 等存储支持，完整上游历史及原作者署名；已移除 Firebase 接入。
 
